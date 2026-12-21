@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Case study: moving analytics writes out of a customer-facing request path with an event bus, dead-letter queues and a gradual rollout.">
+  <meta name="description" content="A guide to moving secondary work out of a customer request: events, an event bus, dead-letter queues, the transactional outbox and safe rollouts, with a real example from a bank.">
   <meta name="theme-color" content="#f4f1e8">
   <meta property="og:title" content="Logging everything without making the customer wait — Mariano Sánchez de Vera">
   <meta property="og:description" content="How an event bus took cross-region writes out of a customer request and turned one team's fix into a shared mechanism.">
@@ -11,7 +11,7 @@
   <title>Logging everything without making the customer wait — Mariano Sánchez de Vera</title>
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../styles.css?v=6">
-  <link rel="stylesheet" href="case.css?v=1">
+  <link rel="stylesheet" href="case.css?v=3">
   <script defer src="../script.js"></script>
 </head>
 <body>
@@ -31,40 +31,45 @@
     <a class="case-back" href="../index.html#cases">← All case studies</a>
 
     <header class="case-header">
-      <p class="kicker">Case study · Event-driven architecture</p>
+      <p class="kicker">Guide · Event-driven architecture</p>
       <h1>Logging everything without making the customer wait.</h1>
-      <p class="case-lede">A benefits screen in a banking app was blocked on synchronous, cross-region writes to an analytics pipeline. I moved those writes behind an event bus, made failures recoverable, and turned the fix into a mechanism three teams now share.</p>
+      <p class="case-lede">Many requests do two jobs: the one the customer is waiting for, and a record that some other system needs. When the second job runs inside the request, the customer pays for its latency and its failures. This guide explains how to move that work out of the critical path safely, with events, a bus, retries, an outbox and a careful rollout, using a real example from a bank’s loyalty platform.</p>
       <div class="case-meta">
-        <div><span>Context</span><p>Loyalty platform of a digital bank</p></div>
-        <div><span>My role</span><p>Diagnosis, design, implementation, rollout and adoption</p></div>
-        <div><span>Stack</span><p>AWS EventBridge, Lambda, Kinesis, DynamoDB Streams, PostgreSQL</p></div>
+        <div><span>You’ll learn</span><p>Critical vs secondary work, publish/route/deliver, DLQs, the outbox pattern, safe rollouts</p></div>
+        <div><span>Running example</span><p>Recording benefit events in a bank’s data lake</p></div>
+        <div><span>Example stack</span><p>AWS EventBridge, Lambda, Kinesis, DynamoDB Streams, PostgreSQL</p></div>
       </div>
     </header>
 
     <section class="case-tldr" aria-label="Summary">
-      <h2>TL;DR</h2>
+      <h2>Key ideas</h2>
       <ul>
-        <li>Two synchronous writes to a stream in another AWS region sat inside a customer-facing request. Some requests took seconds.</li>
-        <li>The service now publishes a fact to an event bus in its own region; rules decide where each event goes.</li>
-        <li>The screen responded in under a second in the measurements we observed, failed deliveries land in dead-letter queues, and a new destination is a new rule.</li>
-        <li>One gap remains between the database commit and the publish. Today I would close it with a transactional outbox.</li>
+        <li><strong>Separate what must happen now from what must happen eventually.</strong> Only the first belongs in the request.</li>
+        <li>“Do it in the background” is not enough on its own: slow background calls pile up under load.</li>
+        <li><strong>Publish facts; let rules route them.</strong> Producers shouldn’t know destinations, regions or credentials.</li>
+        <li><strong>Every hop that can fail needs a place for failures to land</strong>, and a way to replay only that hop.</li>
+        <li>Delivery is at-least-once and unordered: give events a <strong>stable ID and a version</strong>.</li>
+        <li>The commit-then-publish gap is real. The <strong>transactional outbox</strong> closes it.</li>
       </ul>
     </section>
 
     <article class="case-body">
-      <h2>Context</h2>
-      <p>The platform handled every benefit the bank offered: cashback, coupons, redeemable points and challenges. Every action had to be recorded in the company’s data lake: which benefit was granted, for how much, and, when it wasn’t granted, why.</p>
-      <p>Events came from two main sources:</p>
+      <h2>1. The problem</h2>
+      <p>A request often does more than its main job. It saves the order <em>and</em> writes an audit record, sends an analytics event, notifies another team. When all of that runs synchronously, three things go wrong:</p>
       <ul>
-        <li><strong>The benefits engine.</strong> It received every debit, credit and QR payment. Each transaction arrived as three events (authorization, confirmation, notification); the benefit was evaluated once and later events only updated its data.</li>
-        <li><strong>The coupons service.</strong> Coupons were created on demand, based on the customer’s segment, when the customer opened the benefits screen. Segments change constantly, so coupons couldn’t be pre-created for the whole customer base.</li>
+        <li><strong>Latency coupling.</strong> The customer waits for the slowest secondary write, even though it changes nothing they see.</li>
+        <li><strong>Failure coupling.</strong> If the secondary system is down, you either fail the customer’s request or you swallow the error.</li>
+        <li><strong>Silent loss.</strong> Swallowing the error keeps the customer happy and quietly leaves the other system out of sync, with nothing to replay.</li>
       </ul>
 
-      <h2>The problem</h2>
-      <p>When the coupons service had to create and assign a coupon, it sent two events (created, assigned) to a Kinesis stream owned by the data team, in another account and another region. It did so synchronously: the screen didn’t render until both writes finished.</p>
-      <p>Tracing showed both the endpoint’s total duration and the time spent waiting on those two calls. Some requests took several seconds.</p>
-      <p>There was a second, quieter problem. If the stream write failed, we chose to show the coupon anyway rather than fail the request. The customer never noticed, but the data lake silently drifted out of sync, with no way to repair it.</p>
-
+      <h2>2. The running example</h2>
+      <p>A bank’s loyalty platform handles cashback, coupons, redeemable points and challenges. Every action has to be recorded in the company’s data lake: which benefit was granted, for how much, and, when it wasn’t granted, why. The data lake is fed by Kinesis streams owned by the data team, in a different AWS account and region.</p>
+      <p>Events come from two sources:</p>
+      <ul>
+        <li><strong>The benefits engine</strong>, which processes every card payment and stores its results in DynamoDB.</li>
+        <li><strong>The coupons service</strong>, backed by PostgreSQL. Coupons are created on demand, based on the customer’s segment, when the customer opens the benefits screen in the app.</li>
+      </ul>
+      <p>When the coupons service created and assigned a coupon, it sent two events (created, assigned) to Kinesis synchronously, across regions. The screen didn’t render until both writes finished. Tracing showed both the endpoint’s total duration and the time spent on those two calls, and some requests took several seconds. When a write failed, the service showed the coupon anyway, so the data lake drifted out of sync with no way to repair it. That is the problem from section 1, all three parts of it.</p>
       <figure class="case-figure">
         <svg viewBox="0 0 760 300" role="img" aria-labelledby="fig1-title">
           <title id="fig1-title">Before and after: what the customer waits for</title>
@@ -90,17 +95,38 @@
         <figcaption>Figure 1. The analytics write leaves the customer’s path. The bus delivers it, with retries, after the screen has rendered.</figcaption>
       </figure>
 
-      <h3>Constraints that shaped the solution</h3>
+      <h2>3. Separate “now” from “eventually”</h2>
+      <p>The first step is a question, not a technology: <strong>what does the customer need before we respond?</strong></p>
       <ul>
-        <li>The streams belonged to the data team, in a different account and region. We couldn’t move them.</li>
-        <li>Request volume was high. Simply firing the same slow cross-region calls in the background could pile them up and saturate the instances.</li>
-        <li>There were several producers, many destinations, and three teams with the same need.</li>
-        <li>Our internal deployment platform had no EventBridge integration. It had to be built together with the DevOps team.</li>
+        <li>The coupon must exist and be shown. That is critical work.</li>
+        <li>The data lake must eventually know the coupon was created and assigned. That is secondary work: important, but nobody is waiting for it.</li>
+      </ul>
+      <p>Secondary work can tolerate delay; it can’t tolerate loss. So the goal is not “make it faster”, it is “make it asynchronous <em>and</em> durable”.</p>
+
+      <h2>4. “Just do it in the background” isn’t enough</h2>
+      <p>The tempting fix is to fire the same calls from a background thread and return immediately. It helps latency, but under high request volume, slow cross-region calls accumulate faster than they finish. Threads, connections and memory pile up until the instances saturate, and the customer is coupled to the secondary system again, just indirectly.</p>
+      <p>Two rules for background work in a request-serving process:</p>
+      <ul>
+        <li><strong>Make the background step short and local.</strong> In the example, the service now publishes to an event bus in its own region instead of writing to another region.</li>
+        <li><strong>Bound it.</strong> A worker pool or queue with limited concurrency, never one goroutine or thread per request.</li>
       </ul>
 
-      <h2>The solution</h2>
-      <p>The core idea: <strong>the application only states what happened; a bus decides who cares and delivers it.</strong> Producers stop knowing about destinations, regions or credentials.</p>
+      <h2>5. Choosing a transport</h2>
+      <p>Several designs remove the latency. They differ in what happens as producers and destinations multiply:</p>
+      <table class="case-table">
+        <thead><tr><th>Option</th><th>Good at</th><th>Watch out for</th></tr></thead>
+        <tbody>
+          <tr><td>Synchronous, tuned client</td><td>Smallest change</td><td>The customer still depends on the other system.</td></tr>
+          <tr><td>Fire-and-forget from the app</td><td>No new infrastructure</td><td>Piles up under load; routing and credentials live in every app.</td></tr>
+          <tr><td>Queue + worker (SQS + Lambda)</td><td>Simple and durable</td><td>Routing to many destinations ends up in code; one message can’t easily fan out.</td></tr>
+          <tr><td>Topic + queue per consumer (SNS + SQS)</td><td>Fan-out</td><td>More resources per destination; each consumer transforms on its own.</td></tr>
+          <tr class="chosen"><td>Event bus with rules (EventBridge)</td><td>Filtering, mapping and destinations as configuration; many producers</td><td>More moving parts; at-least-once; no ordering guarantee.</td></tr>
+        </tbody>
+      </table>
+      <p><strong>Rule of thumb:</strong> with one producer and one destination, a queue and a worker is the simpler answer. A bus earns its complexity when there are several producers, many destinations or several teams. In the example there were all three: two sources, many destination streams, and three teams with the same need. That is why the bus won.</p>
 
+      <h2>6. Publish facts, route with rules</h2>
+      <p>The core idea: <strong>the application states what happened; the bus decides who cares and delivers it.</strong> It works like a postal service: whoever sends a letter doesn’t need to know the route.</p>
       <figure class="case-figure">
         <svg viewBox="0 0 760 340" role="img" aria-labelledby="fig2-title">
           <title id="fig2-title">Architecture: producers, event bus, rules and destinations</title>
@@ -133,79 +159,114 @@
         </svg>
         <figcaption>Figure 2. Two producers, one bus, rules per event family. Each failure point has its own dead-letter queue.</figcaption>
       </figure>
-
       <ol>
-        <li><strong>Publish.</strong> The benefits engine already wrote to DynamoDB, so its changes flow through DynamoDB Streams and an EventBridge Pipe that filters and reshapes them. The coupons service, backed by PostgreSQL, publishes to a bus in its own region in the background: a short, same-region call instead of a slow cross-region one.</li>
-        <li><strong>Route.</strong> Each rule on the bus declares which events it takes, how it transforms them and where they go.</li>
+        <li><strong>Publish.</strong> Producers emit facts. A service can publish directly (the coupons service sends to the bus). A database can publish for you through change data capture: the engine’s DynamoDB changes flow through DynamoDB Streams and an EventBridge Pipe that filters and reshapes them.</li>
+        <li><strong>Route.</strong> Each rule declares which events it takes, how it transforms them and where they go.</li>
         <li><strong>Deliver.</strong> A Lambda assumes an IAM role in the data team’s account and writes to the right Kinesis stream. Cross-account permissions live in one place instead of in every producer.</li>
-        <li><strong>Reuse.</strong> Coupon creation also triggers a second rule that calls the notifications API through an API Destination. Pure configuration: no Lambda and no change to the service that created the coupon.</li>
+        <li><strong>Reuse.</strong> The same “coupon created” fact triggers a second rule that calls the notifications API through an API Destination. Pure configuration: no new code in the producer.</li>
       </ol>
+      <p>That last point is the real payoff of the pattern: once facts are published, new consumers cost a rule, not a change to the service that produced them.</p>
 
-      <h3>How events are routed</h3>
+      <h2>7. Design the events</h2>
+      <p>A bus is only as useful as the events on it. A few habits pay off:</p>
       <ul>
-        <li>The three events of a card transaction go to a single transactions stream, with different mappings.</li>
-        <li>Results (cashback, points, challenges, coupons) go to one stream per benefit type.</li>
-        <li>Coupon creation and coupon movements (assigned, activated, reserved, consumed) each go to their own stream.</li>
-        <li>A reversal is two facts, so it is written twice: the transaction is marked as annulled in the transactions stream, and the benefit is marked as reversed in the benefit’s stream.</li>
-        <li>Rejections, with their reason, go to a dedicated stream, so analysts can answer “why didn’t this customer get the benefit?”.</li>
+        <li><strong>One fact per event.</strong> A payment reversal is two facts: the transaction was annulled, and the benefit was reversed. Publish both, to their own destinations, instead of one ambiguous “reversal” event.</li>
+        <li><strong>Publish the “no” too.</strong> In the example, rejections (with their reason) have their own stream, so analysts can answer “why didn’t this customer get the benefit?”.</li>
+        <li><strong>Include an event ID, a type, a version and a timestamp.</strong> Consumers need them for deduplication and ordering (see section 9).</li>
+        <li><strong>Group destinations by meaning.</strong> In the example: one stream for the transaction lifecycle, one per benefit type for results, one per coupon lifecycle step, one for rejections.</li>
       </ul>
 
-      <h2>Failure handling</h2>
-      <p>There are two places where delivery can fail, and each has its own dead-letter queue:</p>
+      <h2>8. Give every failure a place to land</h2>
+      <p>Moving work out of the request doesn’t remove failures; it moves them. List every hop that can fail and decide where its failures go:</p>
       <ul>
-        <li><strong>The bus can’t invoke the Lambda.</strong> EventBridge retries; when retries are exhausted, the event lands in the rule’s DLQ.</li>
-        <li><strong>The Lambda runs but can’t write to Kinesis.</strong> The asynchronous invocation is retried; if it keeps failing, the event goes to the Lambda’s DLQ.</li>
+        <li><strong>The bus can’t invoke the target.</strong> EventBridge retries, and when retries run out, the event lands in the rule’s dead-letter queue (DLQ).</li>
+        <li><strong>The target runs but its own write fails.</strong> The asynchronous Lambda invocation is retried, and then the event goes to the Lambda’s DLQ.</li>
+        <li><strong>A side branch fails</strong> (the notification call). It has its own retries and DLQ.</li>
       </ul>
-      <p>The notifications call has its own retries and DLQ. Reprocessing was manual and scoped to the destination that failed, so a Kinesis outage never re-sends a notification the customer already received.</p>
+      <p>Replay per branch, not per event. If the data lake write failed but the notification succeeded, replaying the whole event would notify the customer twice. In the example, replays were manual and scoped to the failed destination. The next step is a reprocess function that retries only the failed branch, with a maximum number of attempts and a final queue for human review.</p>
 
-      <h2>Decisions and trade-offs</h2>
-      <table class="case-table">
-        <thead><tr><th>Option</th><th>Upside</th><th>Why not</th></tr></thead>
-        <tbody>
-          <tr><td>Keep it synchronous, tune the client</td><td>Smallest change</td><td>The customer still depends on another region.</td></tr>
-          <tr><td>Fire-and-forget from the app</td><td>No new infrastructure</td><td>Slow calls pile up under load; routing and permissions stay in every app.</td></tr>
-          <tr><td>SQS + Lambda</td><td>Simple, fixes latency</td><td>Routing to many streams ends up in code; one message can’t fan out to several consumers.</td></tr>
-          <tr><td>SNS + one queue per consumer</td><td>Fan-out</td><td>More resources per destination; every consumer solves its own transformation.</td></tr>
-          <tr class="chosen"><td><strong>EventBridge</strong></td><td>Filtering, mapping and destinations are configuration; many producers</td><td>Chosen. Cost: more moving parts, at-least-once delivery, no ordering guarantee.</td></tr>
-        </tbody>
-      </table>
-      <p>To be honest about the trade-off: with one producer and one destination, I would have picked SQS + Lambda. What tipped the decision was the number of producers, destinations and teams.</p>
-
-      <h3>Duplicates and ordering</h3>
-      <p>EventBridge delivers at least once and doesn’t guarantee order. The engine already deduplicated transactions before granting a benefit, but that protects the grant, not the delivery to the data lake. The right contract for downstream consumers is a stable event ID plus a version or timestamp, so they can drop duplicates and keep the latest state.</p>
-
-      <h3>Why not something else for the data lake?</h3>
-      <p>Firehose would have produced several files per time or size window; SQS keeps messages for at most 14 days, which makes later reprocessing awkward; and querying the databases would give the final state, losing the intermediate changes the analysts needed.</p>
-
-      <h2>Rollout</h2>
+      <h2>9. At-least-once and unordered</h2>
+      <p>EventBridge delivers at least once and doesn’t guarantee order. Retries make duplicates possible. Two consequences:</p>
       <ul>
-        <li>Tested end to end in the development environment first.</li>
-        <li>Events were versioned, so the new version ran alongside the old synchronous path.</li>
-        <li>Gradual rollout by user cohort, selected with a regular expression on the user UUID. Everyone else stayed on the old path.</li>
-        <li>The data team switched to the new version only after validating that records were arriving correctly.</li>
+        <li>Upstream deduplication protects the business action, not the delivery. In the example, the engine never granted a benefit twice, but the same record could still reach the data lake twice.</li>
+        <li>The contract with consumers should be: <strong>a stable event ID</strong> to drop duplicates, and <strong>a version or timestamp</strong> to keep the latest state when events arrive out of order.</li>
       </ul>
-      <p>Beyond the code, I worked with DevOps to build the EventBridge integration into our deployment platform, with the data team on cross-account permissions and the new streams, and with the other two teams on adoption, including internal technical talks. Each of those teams has since integrated a flow of its own.</p>
 
-      <h2>Results</h2>
+      <h2>10. The gap between commit and publish</h2>
+      <p>There is one failure the DLQs can’t catch. The coupons service commits the coupon to PostgreSQL and then publishes to the bus in the background. If that publish fails, or the instance dies before it happens, the coupon exists and the event is gone. It never reached the bus, so there is nothing to retry.</p>
+      <p>This is the classic <strong>dual-write problem</strong>, and the standard fix is the <strong>transactional outbox</strong>: write the event to an outbox table in the same transaction as the business data, and let a separate worker publish it.</p>
+<pre><code><span class="muted">-- in the request: one transaction, one database</span>
+BEGIN;
+  INSERT INTO coupons (...) VALUES (...);
+  INSERT INTO outbox (event_id, type, payload) VALUES
+    (<span class="accent">'evt-1'</span>, <span class="accent">'coupon.created'</span>,  ...),
+    (<span class="accent">'evt-2'</span>, <span class="accent">'coupon.assigned'</span>, ...);
+COMMIT;
+
+<span class="muted">-- a separate worker, with bounded concurrency</span>
+<span class="muted">loop:</span>
+  rows := SELECT * FROM outbox WHERE published_at IS NULL LIMIT 100
+  PutEvents(rows)                 <span class="muted">-- same event_id on every retry</span>
+  mark published only the entries that succeeded</code></pre>
+      <p>The outbox guarantees the event leaves the database; the bus decides who receives it. They solve different problems and work well together. In the example this was the main improvement left open; it was not implemented.</p>
+      <p>Two related details worth checking in any bus integration:</p>
+      <ul>
+        <li><code>PutEvents</code> can partially fail. Check <code>FailedEntryCount</code> and retry only the failed entries.</li>
+        <li>A Pipe reading from DynamoDB Streams needs its own DLQ and retry limit, and a way to replay before the stream’s 24-hour retention expires.</li>
+      </ul>
+
+      <h2>11. Roll it out without a big bang</h2>
+      <p>Changing how a critical screen records its data is risky, and the consumers are another team. The rollout in the example followed four steps worth copying:</p>
+      <ol>
+        <li><strong>Test end to end</strong> in a development environment first.</li>
+        <li><strong>Version the events.</strong> The new version runs alongside the old synchronous path, so nothing breaks for current consumers.</li>
+        <li><strong>Roll out by cohort.</strong> Users were selected with a regular expression on their UUID: a deterministic, adjustable slice of traffic, with everyone else on the old path.</li>
+        <li><strong>Let the consumer switch last.</strong> The data team moved to the new version only after validating that records arrived correctly.</li>
+      </ol>
+      <p>The non-code work mattered as much: building the bus integration into the deployment platform with DevOps, setting up cross-account permissions and new streams with the data team, and giving talks so the other two teams could adopt the same mechanism. Both did, with one flow each.</p>
+
+      <h2>12. Not everything needs a stream</h2>
+      <p>The same team also needed campaign configuration changes in the data lake. Those happen a few times a month, so a stream would be overkill; the data team asked for files. A proposed design reuses the same bus and adds only what is needed:</p>
+      <ul>
+        <li>Each create or update is a separate event, with an event ID, type, campaign ID, source, version, date and data.</li>
+        <li>Events land as compressed JSON Lines (nested rules, processed line by line) in an S3 bucket in the data account, one file per day, ready the next morning.</li>
+        <li>The file name is fixed by date, so regenerating it replaces the file instead of duplicating it. Late events go into the next file.</li>
+      </ul>
+      <p>Pick the delivery shape for the consumer’s needs: streams for high-frequency facts, files for low-frequency ones.</p>
+
+      <h2>Results in the example</h2>
       <ul>
         <li>The benefits screen responded in under a second in the measurements we observed.</li>
-        <li>Writing to the data lake stopped competing with the customer experience.</li>
+        <li>Recording to the data lake stopped competing with the customer experience.</li>
         <li>Failed deliveries are kept and can be recovered instead of silently disappearing.</li>
-        <li>A shared mechanism: publish a fact, then add rules for whoever needs it. Adding a destination stopped requiring a code change in the producer.</li>
+        <li>A shared mechanism: publish a fact, then add rules for whoever needs it. Three teams use it.</li>
       </ul>
 
-      <h2>What I would do differently today</h2>
-      <p>The remaining gap is in the coupons service. It publishes to the bus in the background, after the PostgreSQL commit. If that publish fails, or the instance dies before it happens, the coupon exists but the event is lost, and the DLQs can’t help because the event never reached the bus.</p>
-      <p>I would close it with a <strong>transactional outbox</strong>: store the pending events in the same transaction as the coupon, and have a separate worker with bounded concurrency publish them with a stable ID per event. The outbox guarantees the event leaves the database; the bus decides who receives it. They solve different problems.</p>
-      <p>I would also:</p>
+      <h2>Checklist</h2>
+      <ol>
+        <li>Split each request into critical and secondary work.</li>
+        <li>Keep background steps short, local and bounded.</li>
+        <li>Pick the simplest transport that fits the number of producers, destinations and teams.</li>
+        <li>Publish facts, not commands to specific destinations.</li>
+        <li>Give events an ID, type, version and timestamp; publish rejections too.</li>
+        <li>Put a DLQ on every hop, and replay per branch.</li>
+        <li>Assume duplicates and disorder downstream.</li>
+        <li>Close the commit-then-publish gap with an outbox.</li>
+        <li>Roll out with versioned events, cohorts and a consumer-validated switch.</li>
+        <li>Alarm on DLQ depth, and reconcile sources against the destination periodically.</li>
+      </ol>
+
+      <h2>Common mistakes</h2>
       <ul>
-        <li>give the Pipe its own DLQ and retry limit, with a way to re-read the source stream before its 24-hour retention expires;</li>
-        <li>automate reprocessing from the DLQs with a maximum number of attempts, leaving only persistent failures for a human;</li>
-        <li>alarm on DLQ depth and run a periodic reconciliation between the source databases and the data lake;</li>
-        <li>check <code>FailedEntryCount</code> on every <code>PutEvents</code> call and retry only the failed entries.</li>
+        <li>Swallowing the secondary write’s error to keep the request green.</li>
+        <li>Moving the same slow call to an unbounded background thread.</li>
+        <li>Adding a bus for one producer and one destination.</li>
+        <li>Replaying a whole event when only one branch failed.</li>
+        <li>Assuming the bus preserves order or delivers exactly once.</li>
+        <li>Publishing after the commit and calling it reliable.</li>
       </ul>
 
-      <p class="case-footer">This case is written from my own experience. Names, internal systems and business figures are left out on purpose; the architecture and trade-offs are what matter.</p>
+      <p class="case-footer">The running example is based on a system I designed, built and rolled out. Company names, internal systems and business figures are left out on purpose; the patterns are what matter.</p>
     </article>
   </main>
 
