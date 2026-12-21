@@ -33,7 +33,7 @@
     <header class="case-header">
       <p class="kicker">Case study · Distributed consistency</p>
       <h1>Undoing a reward when the payment is annulled.</h1>
-      <p class="case-lede">A card payment can be annulled after it has already earned the customer points, or even before the original payment reaches us. Reversing that reward spans our database and an external wallet, with no transaction that covers both. This is how the benefits engine compensates safely, and where the real guarantees end.</p>
+      <p class="case-lede">A bank’s benefits engine gives customers points for their card purchases. When the card processor later annuls one of those payments, the points have to come back, sometimes even before the original payment has been processed. Taking them back spans the engine’s database and an external wallet, with no transaction that covers both. This is how the engine compensates safely, and where the real guarantees end.</p>
       <div class="case-meta">
         <div><span>Context</span><p>Rules engine for a digital bank’s loyalty program</p></div>
         <div><span>Pattern</span><p>Asynchronous compensation with persisted intent and reprocessing</p></div>
@@ -52,9 +52,42 @@
     </section>
 
     <article class="case-body">
-      <h2>Context</h2>
-      <p>The benefits engine consumes card payment events (debit, credit and QR), finds the campaigns that apply and grants rewards. One of those rewards is points: the engine calculates an amount and tops up the customer’s balance in a separate wallet service, which returns a movement ID for that credit.</p>
-      <p>Payments don’t always stay final. The card processor can later report a payment as annulled, and when that happens the points it earned have to come back.</p>
+      <h2>Context: a benefits engine for card payments</h2>
+      <p>The bank runs a loyalty program: customers earn cashback, coupons, challenges and points when they pay with their cards. The <strong>benefits engine</strong> is the service that decides, for every payment, which of those rewards apply and grants them.</p>
+      <p>It works on a stream of transactions. Every debit, credit and QR payment reaches the engine as events from the card processor, and a single purchase produces several of them over time: a notification, an authorization and a confirmation, which can arrive out of order and with a significant gap between them. The engine groups them under the same payment, evaluates it once, and uses the later events only to update the record.</p>
+      <p>Evaluating a payment means matching it against the active campaigns. Each campaign is a declarative rule set (which payment methods, merchants, dates and amounts qualify, and what reward it produces), so the business can launch or change campaigns without a deploy.</p>
+
+      <h3>The original use case: a purchase earns points</h3>
+      <p>Take the simplest flow, the one this case is about:</p>
+      <ol>
+        <li>A customer pays with their credit card.</li>
+        <li>The engine receives the payment events, finds a points campaign that applies (say, a fixed ratio of points per amount spent) and calculates how many points the purchase earns.</li>
+        <li>Points don’t live in the engine. They live in a separate <strong>wallet service</strong> that keeps each customer’s balance. The engine calls the wallet to top up the balance, and the wallet answers with a <strong>movement ID</strong> for that credit.</li>
+        <li>The engine stores the result: which campaign applied, how many points were granted and the wallet’s movement ID.</li>
+      </ol>
+      <p>That flow is idempotent: if the same payment arrives again, the engine sees that the points were already granted and doesn’t credit them twice.</p>
+
+      <h3>Then the payment is annulled</h3>
+      <p>Payments don’t always stay final. Later, the processor can report the same transaction with status <code>ANNULLED</code>. The purchase no longer counts, so the points it earned have to be taken back. That is the reversal this case is about.</p>
+
+      <figure class="case-figure">
+        <svg viewBox="0 0 760 250" role="img" aria-labelledby="fig0-title">
+          <title id="fig0-title">The original flow: a card purchase earns points, and later the payment is annulled</title>
+          <defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+          <g font-family="ui-monospace,monospace" font-size="12" fill="currentColor">
+            <rect x="0" y="20" width="130" height="62" rx="10" fill="none" stroke="currentColor"/><text x="65" y="46" text-anchor="middle">Card purchase</text><text x="65" y="64" text-anchor="middle" opacity=".7" font-size="11">debit/credit/QR</text>
+            <rect x="160" y="14" width="150" height="74" rx="10" fill="none" stroke="currentColor"/><text x="235" y="36" text-anchor="middle">Processor events</text><text x="235" y="54" text-anchor="middle" opacity=".7">notification</text><text x="235" y="68" text-anchor="middle" opacity=".7">authorization</text><text x="235" y="82" text-anchor="middle" opacity=".7">confirmation</text>
+            <rect x="340" y="14" width="200" height="74" rx="10" fill="#c7ff31" fill-opacity=".35" stroke="currentColor"/><text x="440" y="36" text-anchor="middle" font-weight="700">Benefits engine</text><text x="440" y="56" text-anchor="middle" opacity=".7">match campaigns</text><text x="440" y="72" text-anchor="middle" opacity=".7">calculate points</text>
+            <rect x="580" y="20" width="180" height="62" rx="10" fill="none" stroke="currentColor"/><text x="670" y="46" text-anchor="middle">Wallet service</text><text x="670" y="64" text-anchor="middle" opacity=".7" font-size="11">top-up → movement ID</text>
+            <path d="M130 51H158" stroke="currentColor" marker-end="url(#a0)"/><path d="M310 51H338" stroke="currentColor" marker-end="url(#a0)"/><path d="M540 51H578" stroke="currentColor" marker-end="url(#a0)"/>
+            <rect x="320" y="130" width="240" height="44" rx="10" fill="none" stroke="currentColor"/><text x="440" y="150" text-anchor="middle">Stored result</text><text x="440" y="166" text-anchor="middle" opacity=".7">campaign · points · movement ID</text>
+            <path d="M440 88V128" stroke="currentColor" marker-end="url(#a0)"/>
+            <rect x="160" y="196" width="150" height="44" rx="10" fill="#ff6b4a" fill-opacity=".18" stroke="currentColor" stroke-dasharray="5 4"/><text x="235" y="216" text-anchor="middle">Later: ANNULLED</text><text x="235" y="232" text-anchor="middle" opacity=".7">same transaction</text>
+            <path d="M310 218H440V176" fill="none" stroke="currentColor" stroke-dasharray="4 4" marker-end="url(#a0)"/><text x="560" y="222" opacity=".7">→ take the points back</text>
+          </g>
+        </svg>
+        <figcaption>Figure 1. The happy path that comes first. The movement ID the wallet returns at the end is what makes the reversal possible later.</figcaption>
+      </figure>
 
       <h2>The problem</h2>
       <p>Three things make this harder than “subtract the points”:</p>
@@ -89,7 +122,7 @@
             <rect x="520" y="316" width="240" height="88" rx="10" fill="none" stroke="currentColor" stroke-dasharray="5 4"/><text x="640" y="340" text-anchor="middle">Annulment already accepted</text><text x="640" y="362" text-anchor="middle" opacity=".7">skip; pending items follow</text><text x="640" y="380" text-anchor="middle" opacity=".7">their own reprocess path</text>
           </g>
         </svg>
-        <figcaption>Figure 1. “Accepted” means the engine accepted the annulment, not that the wallet has already reversed the balance. That distinction drives everything that follows.</figcaption>
+        <figcaption>Figure 2. “Accepted” means the engine accepted the annulment, not that the wallet has already reversed the balance. That distinction drives everything that follows.</figcaption>
       </figure>
 
       <h3>1. Correlate the annulment with the original payment</h3>
@@ -134,7 +167,7 @@
             <path d="M560 86V130H230V88" fill="none" stroke="currentColor" stroke-dasharray="4 4" marker-end="url(#a2)"/><text x="395" y="152" text-anchor="middle" opacity=".7">success → delete pending · transient → stays pending for the next run</text>
           </g>
         </svg>
-        <figcaption>Figure 2. The reprocess path. Message group = payment ID, so reversals of one payment are serialized; a fresh deduplication ID per publication lets the same pending item be re-queued on a later run.</figcaption>
+        <figcaption>Figure 3. The reprocess path. Message group = payment ID, so reversals of one payment are serialized; a fresh deduplication ID per publication lets the same pending item be re-queued on a later run.</figcaption>
       </figure>
       <ul>
         <li>A scheduler, triggered through an internal endpoint, reads the pending reversals for a given processor and publishes one message per reward.</li>
