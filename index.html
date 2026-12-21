@@ -11,7 +11,7 @@
   <meta property="og:url" content="https://msanchezdevera.github.io/">
   <title>Mariano Sánchez de Vera — Senior Software Engineer</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=5">
+  <link rel="stylesheet" href="styles.css?v=6">
   <script defer src="script.js"></script>
 </head>
 <body>
@@ -19,7 +19,7 @@
   <header class="site-header">
     <a class="brand" href="#top" aria-label="Back to top">MS<span>/</span>DV</a>
     <nav class="nav" aria-label="Primary navigation">
-      <a href="#work">Work</a><a href="#experience">Experience</a><a href="#about">About</a>
+      <a href="#work">Work</a><a href="#cases">Case studies</a><a href="#experience">Experience</a><a href="#about">About</a>
     </nav>
     <div class="header-actions">
       <button class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span></button>
@@ -180,9 +180,26 @@
       </div>
     </section>
 
+    <section class="section cases" id="cases" aria-labelledby="cases-title">
+      <div class="section-heading reveal">
+        <p class="kicker">02 · Case studies</p>
+        <h2 id="cases-title">How I solve hard backend problems.</h2>
+        <p>Real production problems, written up as cases: context, constraints, decisions, trade-offs and what I would change today.</p>
+      </div>
+      <div class="case-list">
+        <a class="case-item reveal" href="cases/off-the-critical-path.html">
+          <p class="project-number">Event-driven architecture · AWS</p>
+          <h3>Logging everything without making the customer wait.</h3>
+          <p>Moving cross-region analytics writes out of a banking app’s request path with an event bus, dead-letter queues and a gradual rollout.</p>
+          <ul class="tags"><li>EventBridge</li><li>Lambda</li><li>Kinesis</li><li>DynamoDB Streams</li><li>Outbox</li></ul>
+          <span class="project-link">Read the case <span aria-hidden="true">↗</span></span>
+        </a>
+      </div>
+    </section>
+
     <section class="section experience" id="experience" aria-labelledby="experience-title">
       <div class="section-heading reveal">
-        <p class="kicker">02 · Experience</p>
+        <p class="kicker">03 · Experience</p>
         <h2 id="experience-title">A decade in systems that cannot stop.</h2>
       </div>
       <div class="timeline">
@@ -195,7 +212,7 @@
 
     <section class="section about" id="about" aria-labelledby="about-title">
       <div class="about-main reveal">
-        <p class="kicker">03 · About</p>
+        <p class="kicker">04 · About</p>
         <h2 id="about-title">Backend depth.<br>AI curiosity.<br>Product instinct.</h2>
         <p>I work best where reliability, ambiguity and scale meet. My background is in distributed backend systems; my current work adds model evaluation, agent architecture and computer vision to that foundation.</p>
       </div>

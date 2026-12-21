@@ -1,0 +1,29 @@
+.case{width:min(calc(100% - 3rem),820px);margin:0 auto;padding:6rem 0 5rem}
+.case-back{display:inline-block;color:var(--muted);font-size:.85rem;margin-bottom:3rem}
+.case-back:hover{color:var(--ink)}
+.case-header h1{font-size:clamp(2.4rem,5.5vw,4.6rem);line-height:.98;letter-spacing:-.055em;margin:.6rem 0 1.6rem}
+.case-lede{font-size:1.2rem;color:var(--muted);max-width:700px}
+.case-meta{display:grid;grid-template-columns:repeat(3,1fr);gap:1rem;margin:2.5rem 0 1rem;border-top:1px solid var(--line);padding-top:1.2rem}
+.case-meta span{display:block;font:700 .68rem ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:.35rem}
+.case-meta p{margin:0;font-size:.92rem}
+.case-tldr{margin:3rem 0;padding:1.6rem 1.8rem;border-radius:var(--radius);background:var(--card);border:1px solid var(--line)}
+.case-tldr h2{font-size:1rem!important;letter-spacing:0!important;margin:0 0 .6rem!important;text-transform:uppercase;font-family:ui-monospace,monospace}
+.case-tldr ul{margin:0;padding-left:1.1rem}
+.case-tldr li{margin:.35rem 0}
+.case-body h2{font-size:clamp(1.7rem,3vw,2.4rem);letter-spacing:-.04em;line-height:1.08;margin:4rem 0 1rem}
+.case-body h3{font-size:1.2rem;margin:2.2rem 0 .6rem}
+.case-body p,.case-body li{font-size:1.05rem;line-height:1.7}
+.case-body li{margin:.4rem 0}
+.case-body strong{font-weight:750}
+.case-body code{font:.88em ui-monospace,monospace;background:var(--surface);padding:.1rem .35rem;border-radius:.3rem}
+.case-figure{margin:2.5rem 0;padding:1.5rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--card);overflow-x:auto}
+.case-figure svg{display:block;width:100%;min-width:560px;height:auto;color:var(--ink)}
+.case-figure figcaption{margin-top:1rem;font-size:.82rem;color:var(--muted)}
+.case-table{width:100%;border-collapse:collapse;margin:1.5rem 0;font-size:.95rem}
+.case-table th,.case-table td{text-align:left;vertical-align:top;padding:.8rem .6rem;border-top:1px solid var(--line)}
+.case-table th{font:700 .7rem ui-monospace,monospace;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.case-table tr.chosen td{background:color-mix(in srgb,var(--accent) 18%,transparent)}
+.case-callout{border-left:3px solid var(--accent);padding:.2rem 0 .2rem 1.2rem;margin:2rem 0;color:var(--muted)}
+.case-footer{margin-top:5rem;padding-top:2rem;border-top:1px solid var(--line);color:var(--muted);font-size:.9rem}
+@media (max-width:600px){.case{width:calc(100% - 2rem);padding-top:4rem}.case-meta{grid-template-columns:1fr}}
+.case-header h1{max-width:none}
