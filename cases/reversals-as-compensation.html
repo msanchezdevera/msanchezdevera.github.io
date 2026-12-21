@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Case study: reversing rewards when a card payment is annulled, with persisted intent, error classification and safe reprocessing across a database and an external wallet.">
+  <meta name="description" content="A guide to compensating actions across services: persisted intent, error classification, idempotency keys and reconciliation, with a real example of reversing loyalty points.">
   <meta name="theme-color" content="#f4f1e8">
-  <meta property="og:title" content="Undoing a reward when the payment is annulled — Mariano Sánchez de Vera">
-  <meta property="og:description" content="Asynchronous compensation without a distributed transaction: persist the intent, classify failures, reprocess only what is pending.">
+  <meta property="og:title" content="How to undo what you can’t roll back — Mariano Sánchez de Vera">
+  <meta property="og:description" content="Compensation instead of rollback, explained with a real example of reversing points when a card payment is annulled.">
   <meta property="og:type" content="article">
-  <title>Undoing a reward when the payment is annulled — Mariano Sánchez de Vera</title>
+  <title>How to undo what you can’t roll back — Mariano Sánchez de Vera</title>
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../styles.css?v=6">
-  <link rel="stylesheet" href="case.css?v=2">
+  <link rel="stylesheet" href="case.css?v=3">
   <script defer src="../script.js"></script>
 </head>
 <body>
@@ -31,45 +31,42 @@
     <a class="case-back" href="../index.html#cases">← All case studies</a>
 
     <header class="case-header">
-      <p class="kicker">Case study · Distributed consistency</p>
-      <h1>Undoing a reward when the payment is annulled.</h1>
-      <p class="case-lede">A bank’s benefits engine gives customers points for their card purchases. When the card processor later annuls one of those payments, the points have to come back, sometimes even before the original payment has been processed. Taking them back spans the engine’s database and an external wallet, with no transaction that covers both. This is how the engine compensates safely, and where the real guarantees end.</p>
+      <p class="kicker">Guide · Distributed consistency</p>
+      <h1>How to undo what you can’t roll back.</h1>
+      <p class="case-lede">Your service granted something through another service’s API, and now it has to take it back. There is no transaction that covers your database and their API. This guide explains the patterns that make the undo safe (compensation, persisted intent, error classification, idempotency keys, reconciliation) using a real example: taking back loyalty points when a card payment is annulled.</p>
       <div class="case-meta">
-        <div><span>Context</span><p>Rules engine for a digital bank’s loyalty program</p></div>
-        <div><span>Pattern</span><p>Asynchronous compensation with persisted intent and reprocessing</p></div>
-        <div><span>Stack</span><p>Go, DynamoDB, SQS FIFO, external wallet API</p></div>
+        <div><span>You’ll learn</span><p>Compensating actions, persisted intent, retry classification, idempotency keys</p></div>
+        <div><span>Running example</span><p>Reversing points in a bank’s benefits engine</p></div>
+        <div><span>Example stack</span><p>Go, DynamoDB, SQS FIFO, an external wallet API</p></div>
       </div>
     </header>
 
     <section class="case-tldr" aria-label="Summary">
-      <h2>TL;DR</h2>
+      <h2>Key ideas</h2>
       <ul>
-        <li>An annulment must undo the reward a payment produced, without re-evaluating the rules and without granting it again later.</li>
-        <li>The engine first persists the annulment and one pending reversal per reward, then calls the wallet to roll back the original movement, then records the outcome.</li>
-        <li>Errors are classified: definitive rejections are recorded and closed; transient ones stay pending and a separate scheduler re-queues only that movement.</li>
-        <li>It avoids most duplicates, but it is not exactly-once. Being explicit about that gap is part of the design.</li>
+        <li>Across services you don’t roll back; you <strong>compensate</strong>: a new action that semantically undoes the first one.</li>
+        <li><strong>Write down the intent before you act.</strong> The pending record is your retry queue and your audit trail.</li>
+        <li><strong>Classify failures.</strong> Definitive errors are recorded and closed; transient ones are retried, but only for a bounded time.</li>
+        <li>Use a <strong>deterministic idempotency key</strong> per operation, not per attempt.</li>
+        <li>Be precise about the guarantee: “at-least-once with idempotent effects” is honest; “exactly-once” usually isn’t.</li>
       </ul>
     </section>
 
     <article class="case-body">
-      <h2>Context: a benefits engine for card payments</h2>
-      <p>The bank runs a loyalty program: customers earn cashback, coupons, challenges and points when they pay with their cards. The <strong>benefits engine</strong> is the service that decides, for every payment, which of those rewards apply and grants them.</p>
-      <p>It works on a stream of transactions. Every debit, credit and QR payment reaches the engine as events from the card processor, and a single purchase produces several of them over time: a notification, an authorization and a confirmation, which can arrive out of order and with a significant gap between them. The engine groups them under the same payment, evaluates it once, and uses the later events only to update the record.</p>
-      <p>Evaluating a payment means matching it against the active campaigns. Each campaign is a declarative rule set (which payment methods, merchants, dates and amounts qualify, and what reward it produces), so the business can launch or change campaigns without a deploy.</p>
+      <h2>1. The problem</h2>
+      <p>Inside one database, undoing something is easy: you roll back the transaction. The trouble starts when the action happened somewhere else. Your service called another team’s API, that API changed its own state, and your database only holds a record of it.</p>
+      <p>Now something tells you to undo it. You can’t roll back the other service’s state, and you can’t wrap your write and their API call in one transaction. Two-phase commit is rarely available over HTTP, and you wouldn’t want it there anyway.</p>
+      <p>The naive approach is “call their API, then update my database”. It breaks in at least three ways:</p>
+      <ul>
+        <li><strong>You crash between the two steps.</strong> The undo happened, but your database doesn’t know it.</li>
+        <li><strong>Their API fails.</strong> Should you retry? For how long? What if the failure is permanent?</li>
+        <li><strong>The response is lost.</strong> You don’t know whether the undo happened, so a retry might apply it twice.</li>
+      </ul>
+      <p>The rest of this guide is a set of patterns for exactly that situation.</p>
 
-      <h3>The original use case: a purchase earns points</h3>
-      <p>Take the simplest flow, the one this case is about:</p>
-      <ol>
-        <li>A customer pays with their credit card.</li>
-        <li>The engine receives the payment events, finds a points campaign that applies (say, a fixed ratio of points per amount spent) and calculates how many points the purchase earns.</li>
-        <li>Points don’t live in the engine. They live in a separate <strong>wallet service</strong> that keeps each customer’s balance. The engine calls the wallet to top up the balance, and the wallet answers with a <strong>movement ID</strong> for that credit.</li>
-        <li>The engine stores the result: which campaign applied, how many points were granted and the wallet’s movement ID.</li>
-      </ol>
-      <p>That flow is idempotent: if the same payment arrives again, the engine sees that the points were already granted and doesn’t credit them twice.</p>
-
-      <h3>Then the payment is annulled</h3>
-      <p>Payments don’t always stay final. Later, the processor can report the same transaction with status <code>ANNULLED</code>. The purchase no longer counts, so the points it earned have to be taken back. That is the reversal this case is about.</p>
-
+      <h2>2. The running example</h2>
+      <p>A bank runs a loyalty program: customers earn rewards when they pay with their cards. A <strong>benefits engine</strong> receives every debit, credit and QR payment as events from the card processor. A single purchase produces several events over time (notification, authorization, confirmation), possibly out of order. The engine groups them into one payment, checks it against the active campaigns and grants whatever applies.</p>
+      <p>For points, the engine calculates the amount and calls a separate <strong>wallet service</strong>, which keeps each customer’s balance. The wallet credits the points and returns a <strong>movement ID</strong>. The engine stores the result: which campaign applied, how many points and that movement ID.</p>
       <figure class="case-figure">
         <svg viewBox="0 0 760 250" role="img" aria-labelledby="fig0-title">
           <title id="fig0-title">The original flow: a card purchase earns points, and later the payment is annulled</title>
@@ -88,19 +85,38 @@
         </svg>
         <figcaption>Figure 1. The happy path that comes first. The movement ID the wallet returns at the end is what makes the reversal possible later.</figcaption>
       </figure>
+      <p>Later, the processor can report the same transaction as <code>ANNULLED</code>. The purchase no longer counts, so the points must come back. The points live in the wallet; the record of the grant lives in the engine’s database. That’s our problem from section 1.</p>
 
-      <h2>The problem</h2>
-      <p>Three things make this harder than “subtract the points”:</p>
+      <h2>3. Compensate, don’t roll back</h2>
+      <p>A <strong>compensating action</strong> is a new operation that semantically undoes a previous one. It doesn’t erase history: the credit happened, and now a reversal happens too. This is the core idea of the <em>saga</em> pattern: every step that changes another service’s state has a defined compensation.</p>
+      <p>Two rules make a compensation correct:</p>
       <ul>
-        <li><strong>No distributed transaction.</strong> The engine’s state lives in DynamoDB; the balance lives in the wallet, behind an HTTP API. There is no single commit that covers both.</li>
-        <li><strong>Order is not guaranteed.</strong> The annulment can arrive before the original payment has been processed, or while it is still being processed.</li>
-        <li><strong>The wallet can be unavailable.</strong> A reversal that fails transiently must not be lost, and one that is rejected for a business reason must not be retried forever.</li>
+        <li><strong>Undo what was done, not what would be done today.</strong> Don’t re-run the campaign rules to figure out how many points to remove: campaigns change. Reverse the original movement by its ID. That’s why storing the movement ID at grant time matters so much.</li>
+        <li><strong>Expect partial compensation.</strong> If 100 points were granted and the wallet can only reverse 60, record 60 reversed and 40 remaining. The compensation reports what it actually did.</li>
       </ul>
-      <p>And the engine must not re-run the rules to decide what to undo: campaigns change over time. It has to reverse exactly what was granted.</p>
 
-      <h2>The approach: persist the intent, then act</h2>
-      <p>The pattern is an asynchronous compensation. Before touching the wallet, the engine writes down what it is about to do. Only then does it call the external service, and afterwards it records how that went.</p>
+      <h2>4. Persist the intent first</h2>
+      <p>Before calling the external service, write down what you’re about to do. Then act. Then record the outcome.</p>
+<pre><code><span class="muted">// 1. Persist the intent, atomically, in your own database</span>
+tx := db.Transaction()
+tx.Put(annulment{paymentID, status: "ACCEPTED"})
+<span class="muted">for</span> _, reward := <span class="muted">range</span> rewardsOf(paymentID) {
+    tx.PutIfAbsent(pendingReversal{paymentID, reward.ID, reward.MovementID})
+}
+tx.Commit()
 
+<span class="muted">// 2. Act on the external service</span>
+result, err := wallet.Rollback(reward.MovementID, idempotencyKey)
+
+<span class="muted">// 3. Record the outcome</span>
+recordOutcome(reward, result, err)</code></pre>
+      <p>Why this order works:</p>
+      <ul>
+        <li>If the process dies after step 1, the pending reversals are still there. Something can pick them up later. Nothing is lost.</li>
+        <li>The <code>PutIfAbsent</code> (a conditional write, like DynamoDB’s <code>attribute_not_exists</code>) means a duplicate annulment event can’t schedule the same reversal twice.</li>
+        <li>The pending record doubles as an audit trail: at any moment you can list what is owed and since when.</li>
+      </ul>
+      <p>Note what “accepted” means here: <em>the system accepted the request to undo</em>, not that the wallet already did it. Keeping those two states separate is what lets you be honest about progress.</p>
       <figure class="case-figure">
         <svg viewBox="0 0 760 420" role="img" aria-labelledby="fig1-title">
           <title id="fig1-title">Annulment flow: resolve, persist intent, roll back, record outcome</title>
@@ -125,34 +141,22 @@
         <figcaption>Figure 2. “Accepted” means the engine accepted the annulment, not that the wallet has already reversed the balance. That distinction drives everything that follows.</figcaption>
       </figure>
 
-      <h3>1. Correlate the annulment with the original payment</h3>
-      <p>The annulment carries the processor’s transaction code, not our internal IDs. The engine rebuilds the same business identifier the original payment was stored under (event type plus transaction code, with a couple of fallback fields when the code is missing). Everything about a payment, including its inputs, stages, rewards and annulment, lives under that one partition key, so a single consistent read answers “what did this payment produce?”.</p>
-
-      <h3>2. Persist the intent</h3>
-      <p>In one conditional DynamoDB transaction the engine writes the annulment state and one <em>pending reversal</em> per reward. The pending items are written with an <code>attribute_not_exists</code> condition, so a duplicate annulment can’t schedule the same reversal twice. If the process dies right after this write, the work is not lost: the pending items are the to-do list.</p>
-
-      <h3>3. Undo exactly what was granted</h3>
-      <p>The reward record kept the wallet’s movement ID from the original top-up. The reversal calls the wallet’s rollback endpoint for that movement, with an idempotency key in the request. Rules are never re-evaluated: the engine reverses the movement, not a recalculated amount.</p>
-      <p>Rollbacks can be partial. If a purchase earned 100 points and the wallet reports 100 reverted, the reward is marked reverted with 0 remaining. If it reports 60, the remaining 40 is recorded. These are movement quantities, not the customer’s total balance.</p>
-
-      <h3>4. Record the outcome</h3>
-      <p>On success, the engine marks the reward as reverted, stores an audit result for the reversal and deletes the pending item. The audit trail matters: downstream, the annulled transaction and the reversed benefit are two different facts and both are reported to the data lake.</p>
-
-      <h2>Classifying failures</h2>
-      <p>The most important decision in the design is what to do when the wallet says no. Retrying a definitive rejection wastes capacity and hides a real problem; giving up on a transient one leaves the customer with rewards that should have been taken back.</p>
+      <h2>5. Classify failures</h2>
+      <p>When the external call fails, the most important question is <em>will retrying help?</em> “Retry everything” wastes capacity and hides real problems. “Retry nothing” leaves customers with rewards that should have been taken back. Decide per error class:</p>
       <table class="case-table">
-        <thead><tr><th>Wallet response</th><th>Meaning</th><th>Engine action</th></tr></thead>
+        <thead><tr><th>Response</th><th>What it usually means</th><th>What to do</th></tr></thead>
         <tbody>
-          <tr><td>2xx</td><td>Rolled back (fully or partially)</td><td>Mark reverted, store remaining quantity, delete pending.</td></tr>
-          <tr><td>4xx, including a 409 that is not a version conflict</td><td>Definitive business rejection</td><td>Record the rejection with its reason, delete pending. The reward is <em>not</em> marked reverted.</td></tr>
-          <tr><td>409 version conflict, 429, 5xx</td><td>Transient: contention, throttling or outage</td><td>Keep the pending item. A scheduler will pick it up.</td></tr>
-          <tr><td>Retry window exceeded (14 days by default)</td><td>Gave up</td><td>Record “skipped: attempts exhausted” and remove pending. Never reported as a successful compensation.</td></tr>
+          <tr><td>2xx</td><td>Done, fully or partially</td><td>Mark as compensated, store what remains, delete the pending record.</td></tr>
+          <tr><td>4xx (validation, business rule)</td><td>Definitive: retrying won’t change the answer</td><td>Record the rejection and its reason, close the pending record. Don’t mark it as compensated.</td></tr>
+          <tr><td>409 version conflict, 429, 5xx, timeouts</td><td>Transient: contention, throttling or an outage</td><td>Keep the pending record. Retry later.</td></tr>
+          <tr><td>Retry window exceeded</td><td>Gave up</td><td>Record “exhausted” explicitly. Never report it as success.</td></tr>
         </tbody>
       </table>
+      <p>Watch out for status codes that mean different things. In the example, the wallet used 409 both for “someone else updated this balance, try again” (transient) and for business conflicts (definitive). The engine looks at the error code in the body, not just the HTTP status.</p>
+      <p>And put a limit on retries. In the example the window was 14 days. After that the item is closed as exhausted, so it shows up in a report instead of retrying forever in silence.</p>
 
-      <h2>Reprocessing only what is pending</h2>
-      <p>Transient failures are handled by a separate path, on purpose. It does not re-enter the annulment flow or re-evaluate the payment; it only retries the single movement that is still pending.</p>
-
+      <h2>6. Retry only what is pending</h2>
+      <p>Retries should go through a separate, narrow path. Don’t replay the whole original flow: that re-reads, re-validates and risks re-scheduling. Retry the single operation that is still owed.</p>
       <figure class="case-figure">
         <svg viewBox="0 0 760 170" role="img" aria-labelledby="fig2-title">
           <title id="fig2-title">Reprocess path: scheduler, pending store, FIFO queue, consumer, wallet</title>
@@ -170,43 +174,68 @@
         <figcaption>Figure 3. The reprocess path. Message group = payment ID, so reversals of one payment are serialized; a fresh deduplication ID per publication lets the same pending item be re-queued on a later run.</figcaption>
       </figure>
       <ul>
-        <li>A scheduler, triggered through an internal endpoint, reads the pending reversals for a given processor and publishes one message per reward.</li>
-        <li>The queue is FIFO with the payment ID as message group, so two reversals of the same payment never run concurrently.</li>
-        <li>If the wallet fails again, the consumer returns an error and the pending item simply stays in DynamoDB for the next run. There is no separate retry state to keep in sync.</li>
+        <li>A scheduler reads the pending records and publishes one message per item.</li>
+        <li>A FIFO queue grouped by the parent entity (here, the payment ID) keeps two compensations of the same payment from running at the same time.</li>
+        <li>If the retry fails transiently, the consumer just returns an error. The pending record stays where it is and the next run picks it up. No second retry state to keep in sync.</li>
       </ul>
 
-      <h2>The edge cases that matter</h2>
+      <h2>7. Idempotency keys: per operation, not per attempt</h2>
+      <p>Idempotency keys protect you from the “response was lost” case: if the server already processed a request with that key, it returns the previous result instead of applying it again. But the key only works if it’s the <strong>same on every retry</strong>.</p>
+<pre><code><span class="muted">// Wrong: a new key on every attempt. A retry looks like a new request.</span>
+key := uuid.New()
+
+<span class="muted">// Right: derived from what the operation is, stable across retries.</span>
+key := fmt.Sprintf(<span class="accent">"reverse:%s:%s"</span>, paymentID, rewardID)</code></pre>
+      <p>This is an easy mistake because the grant side often gets it right (in the example, the credit used a key derived from the campaign and the payment) and the undo side is written later, with less care. Credit idempotency and reversal idempotency are two separate problems. Check both.</p>
+
+      <h2>8. Events arrive out of order</h2>
+      <p>The undo can arrive before the thing it undoes. In the example, the annulment sometimes reached the engine before the original payment had been processed.</p>
+      <p>The fix is a <strong>tombstone</strong>: record the annulment anyway, as accepted, with nothing to reverse. When the original payment arrives, the create path checks for the tombstone and grants nothing. No grant, no compensation needed.</p>
+      <p>Then test every arrival order, not only the obvious one. “Annulment, then create” is the natural test. “Annulment, then a later update event” and “annulment while the credit is still in flight” are the ones that catch real bugs.</p>
+
+      <h2>9. Know which guarantee you have</h2>
+      <p>With the patterns above you get <strong>at-least-once processing with idempotent effects</strong>. That’s a strong, honest guarantee. It is not exactly-once, and these are the gaps that usually remain:</p>
       <ul>
-        <li><strong>Annulment before the payment.</strong> If the original payment isn’t found, the annulment is still accepted and recorded. When the payment finally arrives, the create path sees the accepted annulment and grants nothing. There is nothing to compensate because nothing was given.</li>
-        <li><strong>Payment with no rewards.</strong> Recorded as “nothing to undo”; the wallet is never called.</li>
-        <li><strong>Duplicate annulments.</strong> If the annulment state is already accepted, the flow is skipped. Pending items continue through their own reprocess path.</li>
-        <li><strong>Wrong status.</strong> Events that aren’t actually annulments are rejected as not valid instead of being processed.</li>
+        <li><strong>Write order on your side.</strong> If you delete the pending record before writing the audit result, a crash between the two writes erases the evidence. Write the evidence first, then clean up.</li>
+        <li><strong>The grant that was never recorded.</strong> If the original credit succeeded but your process died before storing the movement ID, the reversal has nothing to reverse. Only a <strong>reconciliation</strong> job that compares your records with the other service’s closes that gap.</li>
+        <li><strong>Tests with a simulated dependency</strong> prove your state machine, not the other service’s contract. Verify the real behavior (does it deduplicate by key? by movement ID?) before promising anything.</li>
       </ul>
 
-      <h2>Testing</h2>
-      <p>BDD integration scenarios run the engine against a simulated wallet and assert the final state in DynamoDB: full success, a transient error followed by a successful reprocess, a 400 rejection, a version conflict, an annulment that arrives before the payment, a rollback that reverts zero, and an expired retry window. They prove the engine’s state machine; they do not certify the real wallet’s contract, which is why the next section exists.</p>
+      <h2>10. Make it observable</h2>
+      <p>A compensation system fails quietly unless you watch it. At minimum, alert on:</p>
+      <ul>
+        <li>the number of pending compensations, and the age of the oldest one;</li>
+        <li>error rate by class (definitive vs transient);</li>
+        <li>items closed as exhausted;</li>
+        <li>entities that should have been compensated but still hold the benefit after the retry window.</li>
+      </ul>
 
-      <h2>Honest guarantees</h2>
-      <p>The design prevents most duplicates: it reads the annulment state consistently, schedules pending work conditionally and skips rewards already marked as reverted. But the wallet call and the local writes are not atomic, and idempotency of the <em>credit</em> is not the same as idempotency of the <em>reversal</em>. Before promising exactly-once, these are the points I would harden:</p>
+      <h2>Checklist</h2>
       <ol>
-        <li><strong>A deterministic idempotency key per reversal.</strong> If the key is generated fresh on every attempt and the wallet applies a rollback but the response is lost, the retry looks like a new request. Either the wallet must deduplicate by movement ID, or the engine should persist one key per reversal and reuse it on every attempt.</li>
-        <li><strong>Test every arrival order.</strong> “Annulment, then create” is covered. “Annulment, then a later update event, with no evaluation snapshot yet” deserves the same test, along with an annulment racing a credit that is still in flight.</li>
-        <li><strong>Order local writes so a crash leaves evidence.</strong> Record the audit result before deleting the pending item, not after. Otherwise a crash between the two writes erases the trace.</li>
-        <li><strong>Reconcile ambiguous credits.</strong> If a top-up succeeded but the engine crashed before storing its movement ID, a later reversal has nothing to roll back. Only a periodic reconciliation against the wallet closes that gap end to end.</li>
+        <li>Store the other service’s ID for every action you may need to undo.</li>
+        <li>Persist the intent (one pending record per action) before calling out, with a conditional write.</li>
+        <li>Reverse the original action by ID; never recompute it.</li>
+        <li>Handle partial results.</li>
+        <li>Classify errors into definitive and transient, reading the error body, not only the status.</li>
+        <li>Retry only pending items, through a narrow path, with a time limit.</li>
+        <li>Derive idempotency keys from the operation, not the attempt.</li>
+        <li>Record tombstones for undo requests that arrive first.</li>
+        <li>Write evidence before cleaning up.</li>
+        <li>Reconcile periodically, and alert on pending age.</li>
       </ol>
 
-      <h2>Observability</h2>
-      <p>The engine emits duration metrics for the reversal and reprocess paths, counters for rejected and discarded annulments, and business events with the wallet movement IDs. The alerts I would add on top: number and age of pending reversals, rollback error rate by class, DLQ depth, and annulled payments that still hold rewards after the retry window.</p>
-
-      <h2>Takeaways</h2>
+      <h2>Common mistakes</h2>
       <ul>
-        <li>When you can’t have a distributed transaction, write the intent down first. The pending item is both the retry queue and the audit trail.</li>
-        <li>Classify errors explicitly. “Retry everything” and “retry nothing” are both wrong.</li>
-        <li>Reverse what was granted, using the original movement, never a recalculation.</li>
-        <li>Name the guarantee you actually have. “At-least-once with idempotent effects” is a respectable answer; claiming exactly-once without the pieces above is not.</li>
+        <li>Calling the external API first and writing to your database afterwards.</li>
+        <li>Recalculating the amount to undo from today’s rules.</li>
+        <li>Generating a fresh idempotency key on every retry.</li>
+        <li>Retrying 4xx errors, or giving up on 5xx errors.</li>
+        <li>Reporting “accepted” as if it meant “done”.</li>
+        <li>Testing only the happy arrival order.</li>
+        <li>Claiming exactly-once.</li>
       </ul>
 
-      <p class="case-footer">This case is written from my own experience. Names, internal systems and business figures are left out on purpose; the architecture and trade-offs are what matter.</p>
+      <p class="case-footer">The running example is based on a system I worked on. Company names, internal systems and business figures are left out on purpose; the patterns are what matter.</p>
     </article>
   </main>
 
