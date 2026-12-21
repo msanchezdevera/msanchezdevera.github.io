@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A guide to designing an event-driven rules engine for card payments: declarative campaigns, a generic core, chains of incompatible rewards, multiple events per payment, and idempotent side effects.">
+  <meta name="theme-color" content="#f4f1e8">
+  <meta property="og:title" content="Designing a rules engine for payment events — Mariano Sánchez de Vera">
+  <meta property="og:description" content="Declarative campaigns, a generic core, out-of-order events and idempotent rewards, explained with a real loyalty engine written in Go.">
+  <meta property="og:type" content="article">
+  <title>Designing a rules engine for payment events — Mariano Sánchez de Vera</title>
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../styles.css?v=6">
+  <link rel="stylesheet" href="case.css?v=3">
+  <script defer src="../script.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="../index.html" aria-label="Home">MS<span>/</span>DV</a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a href="../index.html#work">Work</a><a href="../index.html#cases">Case studies</a><a href="../index.html#experience">Experience</a><a href="../index.html#about">About</a>
+    </nav>
+    <div class="header-actions">
+      <button class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span></button>
+      <a class="button button-small" href="mailto:msanchezdevera@gmail.com">Let’s talk</a>
+    </div>
+  </header>
+
+  <main id="main" class="case">
+    <a class="case-back" href="../index.html#cases">← All case studies</a>
+
+    <header class="case-header">
+      <p class="kicker">Guide · Event-driven design</p>
+      <h1>Designing a rules engine for payment events.</h1>
+      <p class="case-lede">Every card payment can earn a customer something: cashback, points, progress on a challenge. The rules change every week; the payments never stop. This guide walks through the design decisions behind an engine that decides those rewards, using a real loyalty engine written in Go as the running example.</p>
+      <div class="case-meta">
+        <div><span>You’ll learn</span><p>Declarative rules, ports and adapters, chains of responsibility, out-of-order events, idempotent effects</p></div>
+        <div><span>Running example</span><p>A bank’s benefits engine, migrated from Java to Go</p></div>
+        <div><span>Example stack</span><p>Go, SQS FIFO, DynamoDB, an external wallet API</p></div>
+      </div>
+    </header>
+
+    <section class="case-tldr" aria-label="Summary">
+      <h2>Key ideas</h2>
+      <ul>
+        <li><strong>Campaigns are data, not code.</strong> Code provides the kinds of calculation; configuration decides when they apply.</li>
+        <li><strong>Keep the core generic.</strong> The pipeline knows nothing about cashback or points; business behavior plugs in through interfaces.</li>
+        <li><strong>A payment is many events.</strong> Give it a stable identity, evaluate it once, record every stage.</li>
+        <li><strong>Make inputs deterministic.</strong> Store enrichment data the first time, so a reprocess gives the same answer.</li>
+        <li><strong>A “no” is not an error.</strong> Separate business rejections from technical failures.</li>
+        <li><strong>Protect side effects</strong> with deterministic keys and optimistic locking, and be honest that it is not exactly-once.</li>
+      </ul>
+    </section>
+
+    <article class="case-body">
+      <h2>1. The problem</h2>
+      <p>A bank runs a loyalty program. When a customer pays with a debit card, a credit card or a QR code, the payment may earn cashback, points, a coupon or progress on a challenge, depending on the campaigns active that day. Campaigns are created by the business team, change often and can overlap.</p>
+      <p>The first version of the system, in Java, was built around cashback: workflows and queues designed for one reward type. Every new kind of reward meant new code paths. The goal of the rewrite was a <strong>generic engine</strong>: one processing pipeline, with reward types and campaigns added without rebuilding it. Its first production rollout was for loyalty points.</p>
+      <p>The requirements that shaped the design:</p>
+      <ul>
+        <li>Campaigns must change without a deploy.</li>
+        <li>Some rewards are incompatible (a “first purchase” bonus replaces the regular cashback, it doesn’t add to it).</li>
+        <li>Each payment arrives as several events, out of order, sometimes far apart in time.</li>
+        <li>Granting a reward calls an external wallet. It must never happen twice.</li>
+      </ul>
+
+      <h2>2. The pipeline</h2>
+      <p>Before the design choices, here is the path a single event takes:</p>
+      <figure class="case-figure">
+        <svg viewBox="0 0 760 250" role="img" aria-labelledby="fig1-title">
+          <title id="fig1-title">Pipeline of a payment event through the engine</title>
+          <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+          <g font-family="ui-monospace,monospace" font-size="12" fill="currentColor">
+            <rect x="0" y="20" width="110" height="56" rx="10" fill="none" stroke="currentColor"/><text x="55" y="44" text-anchor="middle">SQS FIFO</text><text x="55" y="62" text-anchor="middle" opacity=".7" font-size="11">payment events</text>
+            <rect x="130" y="20" width="180" height="56" rx="10" fill="none" stroke="currentColor"/><text x="220" y="44" text-anchor="middle">Resolve context</text><text x="220" y="62" text-anchor="middle" opacity=".7" font-size="11">identity · owner · stage</text>
+            <rect x="330" y="20" width="190" height="56" rx="10" fill="none" stroke="currentColor"/><text x="425" y="38" text-anchor="middle">Choose action</text><text x="425" y="54" text-anchor="middle" opacity=".7" font-size="11">create · update ·</text><text x="425" y="68" text-anchor="middle" opacity=".7" font-size="11">reprocess · reverse</text>
+            <rect x="540" y="20" width="220" height="56" rx="10" fill="none" stroke="currentColor"/><text x="650" y="44" text-anchor="middle">Enrich (concurrent)</text><text x="650" y="62" text-anchor="middle" opacity=".7" font-size="11">user data, segments…</text>
+            <path d="M110 48H128" stroke="currentColor" marker-end="url(#a1)"/><path d="M310 48H328" stroke="currentColor" marker-end="url(#a1)"/><path d="M520 48H538" stroke="currentColor" marker-end="url(#a1)"/>
+            <path d="M650 76V110H130V138" fill="none" stroke="currentColor" marker-end="url(#a1)"/>
+            <rect x="0" y="140" width="260" height="62" rx="10" fill="#c7ff31" fill-opacity=".35" stroke="currentColor"/><text x="130" y="164" text-anchor="middle">Find matching campaigns</text><text x="130" y="182" text-anchor="middle" opacity=".7">declarative rule sets (cached)</text>
+            <rect x="290" y="140" width="200" height="62" rx="10" fill="#c7ff31" fill-opacity=".35" stroke="currentColor"/><text x="390" y="164" text-anchor="middle">Evaluate + calculate</text><text x="390" y="182" text-anchor="middle" opacity=".7">chain of reward types</text>
+            <rect x="520" y="140" width="240" height="62" rx="10" fill="none" stroke="currentColor"/><text x="640" y="164" text-anchor="middle">Persist + publish</text><text x="640" y="182" text-anchor="middle" opacity=".7">DynamoDB · versions · events</text>
+            <path d="M260 171H288" stroke="currentColor" marker-end="url(#a1)"/><path d="M490 171H518" stroke="currentColor" marker-end="url(#a1)"/>
+            <text x="0" y="236" opacity=".7">Generic core: everything here. Business unit: the enrichers, matchers, evaluators and calculators it plugs in.</text>
+          </g>
+        </svg>
+        <figcaption>Figure 1. One pipeline for every reward type. The highlighted steps are where campaigns and business logic come in.</figcaption>
+      </figure>
+
+      <h2>3. Campaigns are data, not code</h2>
+      <p>The single most important decision: a campaign is a <strong>declarative rule set</strong>, stored and served by its own API, not an <code>if</code> in the engine. A rule set says what kind of event it receives, what it produces, how to find it, when it is valid and which rules must hold:</p>
+<pre><code>{
+  <span class="accent">"receives"</span>: <span class="accent">"PAYMENT"</span>,
+  <span class="accent">"produces"</span>: <span class="accent">"POINTS"</span>,
+  <span class="accent">"criteria_indexes"</span>: [<span class="accent">"payment_method:CREDIT"</span>],
+  <span class="accent">"validity_periods"</span>: [{ <span class="accent">"from"</span>: <span class="accent">"2026-03-01"</span>, <span class="accent">"to"</span>: <span class="accent">"2026-03-31"</span> }],
+  <span class="accent">"rules"</span>: [
+    { <span class="accent">"field"</span>: <span class="accent">"amount"</span>, <span class="accent">"op"</span>: <span class="accent">"gte"</span>, <span class="accent">"value"</span>: 1000 }
+  ],
+  <span class="accent">"calculation"</span>: { <span class="accent">"type"</span>: <span class="accent">"ratio"</span>, <span class="accent">"points_per_unit"</span>: 0.01, <span class="accent">"rounding"</span>: <span class="accent">"down"</span> }
+}</code></pre>
+      <p class="case-callout">Simplified, illustrative shape. The point is the split, not the exact schema.</p>
+      <p>The split is the design: <strong>code provides the kinds of calculation</strong> (a ratio, a fixed amount, progress toward a goal) and the integrations that execute them; <strong>configuration decides when they apply</strong> and with what parameters. The business can launch a March campaign for credit cards with a minimum amount without anyone deploying anything.</p>
+      <p>Two practical notes:</p>
+      <ul>
+        <li><strong>Index the lookup.</strong> With many campaigns, you don’t evaluate all of them per payment. Criteria indexes (payment method, merchant, and so on) narrow the candidates first.</li>
+        <li><strong>Cache the rule sets.</strong> They change rarely compared with payment volume. An in-memory cache (the example used Ristretto) keeps the rule set API off the hot path.</li>
+      </ul>
+
+      <h2>4. Keep the core generic: ports and adapters</h2>
+      <p>The engine is split in two:</p>
+      <ul>
+        <li>A <strong>generic core library</strong> with the models, the pipeline and the <em>ports</em>: interfaces for storage, queues, enrichers, evaluators and calculators. It contains no business logic.</li>
+        <li>A <strong>business unit</strong> application that implements those ports for one bank: how to extract fields from its payments, which data to enrich, how each reward type is calculated.</li>
+      </ul>
+<pre><code><span class="muted">// The core only knows interfaces.</span>
+<span class="muted">type</span> Calculator <span class="muted">interface</span> {
+    Calculate(ctx Context, rs RuleSet, evt Event) (Output, <span class="muted">error</span>)
+}
+
+<span class="muted">// The business unit registers implementations at startup.</span>
+bundle.Register(<span class="accent">"POINTS"</span>, pointsCalculator{wallet: walletAdapter})
+bundle.Register(<span class="accent">"CASHBACK"</span>, cashbackCalculator{})</code></pre>
+      <p>This is hexagonal architecture applied to a pipeline. The payoff is concrete: AWS and HTTP adapters are injected, so the core is tested without real infrastructure, and a new reward type is a new implementation, not a change to the pipeline.</p>
+
+      <h2>5. Incompatible rewards: a chain of responsibility</h2>
+      <p>Rewards interact. A “first purchase” bonus should replace the regular cashback on that payment, not stack on top of it. Encoding every pairwise rule would get out of hand quickly.</p>
+      <p>The example uses a <strong>chain of responsibility</strong>: each reward type is a link, evaluated in order, and a link can stop the chain.</p>
+<pre><code>chain := []Link{firstPurchase, cashback, challengeProgress, points}
+
+<span class="muted">for</span> _, link := <span class="muted">range</span> chain {
+    <span class="muted">if</span> !link.Enabled(user) { <span class="muted">continue</span> }       <span class="muted">// feature flag + allow list</span>
+    result, next := link.Apply(payment)
+    results = <span class="accent">append</span>(results, result...)
+    <span class="muted">if</span> !next { <span class="muted">break</span> }                      <span class="muted">// e.g. first purchase applied</span>
+}</code></pre>
+      <p>Each link also declares its own preconditions: some need a known user and a loyalty profile, some only apply to credit, some only to credit and debit. And each link has a <strong>feature flag and an allow list</strong>, so a new reward type can be enabled for a subset of users before everyone else.</p>
+
+      <h2>6. One payment, many events</h2>
+      <p>A card payment is not one message. The processor sends a <strong>notification</strong>, an <strong>authorization</strong> and a <strong>confirmation</strong>, which can arrive out of order and with a significant gap between them. The goal: grant the reward on the <em>first event that can be evaluated</em>, and keep the others for audit without granting again.</p>
+      <figure class="case-figure">
+        <svg viewBox="0 0 760 210" role="img" aria-labelledby="fig2-title">
+          <title id="fig2-title">Three events of one payment share a stable identity; only the first evaluable one grants</title>
+          <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+          <g font-family="ui-monospace,monospace" font-size="12" fill="currentColor">
+            <path d="M0 40H740" stroke="currentColor" marker-end="url(#a2)"/><text x="745" y="44" opacity=".7">t</text>
+            <circle cx="90" cy="40" r="7" fill="#c7ff31" stroke="currentColor"/><text x="90" y="24" text-anchor="middle">authorization</text>
+            <circle cx="360" cy="40" r="7" fill="none" stroke="currentColor"/><text x="360" y="24" text-anchor="middle">notification</text>
+            <circle cx="640" cy="40" r="7" fill="none" stroke="currentColor"/><text x="640" y="24" text-anchor="middle">confirmation</text>
+            <rect x="20" y="80" width="140" height="56" rx="10" fill="#c7ff31" fill-opacity=".35" stroke="currentColor"/><text x="90" y="104" text-anchor="middle">evaluate + grant</text><text x="90" y="122" text-anchor="middle" opacity=".7">full path</text>
+            <rect x="290" y="80" width="140" height="56" rx="10" fill="none" stroke="currentColor"/><text x="360" y="104" text-anchor="middle">record stage</text><text x="360" y="122" text-anchor="middle" opacity=".7">no new grant</text>
+            <rect x="570" y="80" width="140" height="56" rx="10" fill="none" stroke="currentColor"/><text x="640" y="104" text-anchor="middle">record stage</text><text x="640" y="122" text-anchor="middle" opacity=".7">no new grant</text>
+            <path d="M90 48V78" stroke="currentColor" marker-end="url(#a2)"/><path d="M360 48V78" stroke="currentColor" marker-end="url(#a2)"/><path d="M640 48V78" stroke="currentColor" marker-end="url(#a2)"/>
+            <rect x="20" y="160" width="690" height="40" rx="10" fill="none" stroke="currentColor" stroke-dasharray="5 4"/><text x="365" y="185" text-anchor="middle">one partition per payment: input · stages · outputs · evaluation snapshot (versioned)</text>
+          </g>
+        </svg>
+        <figcaption>Figure 2. Order varies from payment to payment. Whatever arrives first and can be evaluated does the work; the rest only add their stage.</figcaption>
+      </figure>
+      <p>Three techniques make this work:</p>
+      <ul>
+        <li><strong>A stable business identity.</strong> The engine derives the payment’s ID from the processor’s data (event type and transaction code), not from the queue message. Redeliveries and sibling events all land on the same identity.</li>
+        <li><strong>One partition per payment.</strong> Everything about a payment lives under one DynamoDB partition key: the input with its enrichment data, one record per stage, the outputs or rejections, and a versioned evaluation snapshot. “Has this payment already been evaluated?” is a single read.</li>
+        <li><strong>Serialize per user, parallelize across users.</strong> A FIFO queue with the user as message group orders deliveries, but it can hand a worker several messages of the same group in one batch. If those go to a shared pool of workers, they still run concurrently. The fix is to group the received batch by user and process each group sequentially, keeping parallelism between users.</li>
+      </ul>
+      <p class="case-callout">FIFO alone is not serialization. Check what your consumer does with a batch, and what your visibility timeout allows, before assuming two events of the same user never race.</p>
+
+      <h2>7. Make reprocessing deterministic</h2>
+      <p>Enrichment calls other services: customer profile, segments, loyalty status. Those answers change over time. If a reprocess fetched them again, the same payment could get a different result next week.</p>
+      <p>The rule in the example: <strong>enrich once, write once</strong>. Enrichers run concurrently (one goroutine each, from a worker pool) on the first full evaluation, and their results are stored with the input. A reprocess reuses the stored data instead of calling the services again. The result depends only on what was known when the payment happened.</p>
+
+      <h2>8. A “no” is not an error</h2>
+      <p>Most payments don’t qualify for most campaigns. If “not eligible” were treated as a failure, every ineligible purchase would be retried, alerted on and dead-lettered.</p>
+      <ul>
+        <li><strong>Business outcomes</strong> (not eligible, cap reached, condition not met) complete normally and are stored as <em>rejections</em> with their reason. Analysts can later answer “why didn’t this customer get cashback?”.</li>
+        <li><strong>Technical failures</strong> (a dependency is down, a write conflicted) are classified for recovery: redelivery, or a copy sent to a reprocess queue once the input is safely stored.</li>
+      </ul>
+
+      <h2>9. Protecting the side effect</h2>
+      <p>The dangerous moment is the wallet call. The table shows what can go wrong at each point:</p>
+      <table class="case-table">
+        <thead><tr><th>Crash or failure…</th><th>Risk</th><th>Defense</th></tr></thead>
+        <tbody>
+          <tr><td>before the input is stored</td><td>None: nothing happened yet</td><td>Redelivery runs the original path again.</td></tr>
+          <tr><td>after storing the input, before the wallet call</td><td>Lost evaluation</td><td>Classified retry, or a reprocess that reuses the stored input.</td></tr>
+          <tr><td>after the wallet call, before storing the result</td><td>Points granted but not recorded; a retry could grant again</td><td>Deterministic idempotency key, so the wallet answers “already processed”.</td></tr>
+          <tr><td>after storing the result, before acking the message</td><td>Duplicate delivery</td><td>The snapshot and outputs show the work is done; stage writes are conditional.</td></tr>
+        </tbody>
+      </table>
+      <p>Two mechanisms do most of the work:</p>
+      <ul>
+        <li><strong>Deterministic idempotency keys.</strong> The points credit uses a key derived from the campaign and the payment (<code>POINTS_{ruleSetID}_{inputID}</code>), and the engine also skips the call if any points output already exists for the payment. A “key already processed” answer from the wallet is treated as a previous success.</li>
+        <li><strong>Optimistic locking.</strong> Results are written with conditional transactions that check the versions read at the start haven’t changed. A stale worker fails its write instead of silently overwriting, without a permanent distributed lock.</li>
+      </ul>
+      <p>Know the limits, too:</p>
+      <ul>
+        <li>The key derives from the rule set ID. If the campaign changes between the credit and the retry, the key changes too.</li>
+        <li>A duplicate answer from the wallet protects against a double credit, but it doesn’t give you back the movement ID. Without it, a later reversal has nothing to point at.</li>
+        <li>DynamoDB transactions are limited to a batch of items, so a large write isn’t globally atomic, and it is never atomic with the HTTP call.</li>
+      </ul>
+      <p>The honest guarantee is <strong>at-least-once delivery with idempotent effects within the scope of the key</strong>. To go further: persist a stable credit intent before calling out, reconcile ambiguous results against the wallet, and publish outcomes through a durable mechanism. The <a href="reversals-as-compensation.html">guide on undoing what you can’t roll back</a> covers the reverse direction.</p>
+
+      <h2>10. Observe and test it</h2>
+      <h3>What to measure</h3>
+      <ul>
+        <li>Latency from payment event to reward, per action and per external dependency.</li>
+        <li>Age of the oldest message and queue backlog.</li>
+        <li>Technical errors, business rejections, duplicate (409) responses and DLQ depth.</li>
+        <li>Payments with an input but without the expected output: the silent failure.</li>
+      </ul>
+      <p>Structured logs carry a trace ID, the input event ID, and the worker and goroutine IDs, so one payment can be followed across concurrent workers.</p>
+      <h3>How to test</h3>
+      <p>Unit tests for the core with fake adapters, and integration tests with Testcontainers, LocalStack (AWS) and WireMock (external APIs), plus BDD scenarios for the business flows. The scenarios worth writing first are the unpleasant ones: events in every order, a duplicate delivery, a wallet timeout after the credit, a campaign that changes mid-retry.</p>
+
+      <h2>Why Go?</h2>
+      <p>A fair question, since the previous system was Java. The decisive change was the design (a declarative model and a generic core), not the language. Go made two things easier: cheap concurrency for enrichers and per-user workers through goroutines, and a lightweight binary. The same design would work in Java; it just wasn’t the one the old system had.</p>
+
+      <h2>Checklist</h2>
+      <ol>
+        <li>Model campaigns as data; keep calculation types in code.</li>
+        <li>Index and cache rule sets; keep their API off the hot path.</li>
+        <li>Keep the pipeline generic; plug business logic in through interfaces.</li>
+        <li>Encode reward compatibility as an ordered chain, with flags per link.</li>
+        <li>Derive a stable business identity for every payment.</li>
+        <li>Store every stage; evaluate once.</li>
+        <li>Serialize per user explicitly; don’t rely on FIFO alone.</li>
+        <li>Store enrichment results; reprocess from them.</li>
+        <li>Record business rejections as results, not errors.</li>
+        <li>Use deterministic keys and optimistic locking for side effects, and write down what they don’t cover.</li>
+      </ol>
+
+      <p class="case-footer">The running example is based on a system I worked on. Company names, internal systems and business figures are left out on purpose; the patterns are what matter.</p>
+    </article>
+  </main>
+
+  <footer><p>© <span id="year">2026</span> Mariano Sánchez de Vera</p><a href="../index.html#cases">More case studies ↑</a></footer>
+</body>
+</html>
