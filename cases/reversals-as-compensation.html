@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Case study: reversing rewards when a card payment is annulled, with persisted intent, error classification and safe reprocessing across a database and an external wallet.">
+  <meta name="theme-color" content="#f4f1e8">
+  <meta property="og:title" content="Undoing a reward when the payment is annulled — Mariano Sánchez de Vera">
+  <meta property="og:description" content="Asynchronous compensation without a distributed transaction: persist the intent, classify failures, reprocess only what is pending.">
+  <meta property="og:type" content="article">
+  <title>Undoing a reward when the payment is annulled — Mariano Sánchez de Vera</title>
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../styles.css?v=6">
+  <link rel="stylesheet" href="case.css?v=2">
+  <script defer src="../script.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="../index.html" aria-label="Home">MS<span>/</span>DV</a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a href="../index.html#work">Work</a><a href="../index.html#cases">Case studies</a><a href="../index.html#experience">Experience</a><a href="../index.html#about">About</a>
+    </nav>
+    <div class="header-actions">
+      <button class="theme-toggle" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span></button>
+      <a class="button button-small" href="mailto:msanchezdevera@gmail.com">Let’s talk</a>
+    </div>
+  </header>
+
+  <main id="main" class="case">
+    <a class="case-back" href="../index.html#cases">← All case studies</a>
+
+    <header class="case-header">
+      <p class="kicker">Case study · Distributed consistency</p>
+      <h1>Undoing a reward when the payment is annulled.</h1>
+      <p class="case-lede">A card payment can be annulled after it has already earned the customer points, or even before the original payment reaches us. Reversing that reward spans our database and an external wallet, with no transaction that covers both. This is how the benefits engine compensates safely, and where the real guarantees end.</p>
+      <div class="case-meta">
+        <div><span>Context</span><p>Rules engine for a digital bank’s loyalty program</p></div>
+        <div><span>Pattern</span><p>Asynchronous compensation with persisted intent and reprocessing</p></div>
+        <div><span>Stack</span><p>Go, DynamoDB, SQS FIFO, external wallet API</p></div>
+      </div>
+    </header>
+
+    <section class="case-tldr" aria-label="Summary">
+      <h2>TL;DR</h2>
+      <ul>
+        <li>An annulment must undo the reward a payment produced, without re-evaluating the rules and without granting it again later.</li>
+        <li>The engine first persists the annulment and one pending reversal per reward, then calls the wallet to roll back the original movement, then records the outcome.</li>
+        <li>Errors are classified: definitive rejections are recorded and closed; transient ones stay pending and a separate scheduler re-queues only that movement.</li>
+        <li>It avoids most duplicates, but it is not exactly-once. Being explicit about that gap is part of the design.</li>
+      </ul>
+    </section>
+
+    <article class="case-body">
+      <h2>Context</h2>
+      <p>The benefits engine consumes card payment events (debit, credit and QR), finds the campaigns that apply and grants rewards. One of those rewards is points: the engine calculates an amount and tops up the customer’s balance in a separate wallet service, which returns a movement ID for that credit.</p>
+      <p>Payments don’t always stay final. The card processor can later report a payment as annulled, and when that happens the points it earned have to come back.</p>
+
+      <h2>The problem</h2>
+      <p>Three things make this harder than “subtract the points”:</p>
+      <ul>
+        <li><strong>No distributed transaction.</strong> The engine’s state lives in DynamoDB; the balance lives in the wallet, behind an HTTP API. There is no single commit that covers both.</li>
+        <li><strong>Order is not guaranteed.</strong> The annulment can arrive before the original payment has been processed, or while it is still being processed.</li>
+        <li><strong>The wallet can be unavailable.</strong> A reversal that fails transiently must not be lost, and one that is rejected for a business reason must not be retried forever.</li>
+      </ul>
+      <p>And the engine must not re-run the rules to decide what to undo: campaigns change over time. It has to reverse exactly what was granted.</p>
+
+      <h2>The approach: persist the intent, then act</h2>
+      <p>The pattern is an asynchronous compensation. Before touching the wallet, the engine writes down what it is about to do. Only then does it call the external service, and afterwards it records how that went.</p>
+
+      <figure class="case-figure">
+        <svg viewBox="0 0 760 420" role="img" aria-labelledby="fig1-title">
+          <title id="fig1-title">Annulment flow: resolve, persist intent, roll back, record outcome</title>
+          <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+          <g font-family="ui-monospace,monospace" font-size="12" fill="currentColor">
+            <rect x="0" y="20" width="160" height="50" rx="10" fill="none" stroke="currentColor"/><text x="80" y="41" text-anchor="middle">Annulment event</text><text x="80" y="58" text-anchor="middle" opacity=".7">status: ANNULLED</text>
+            <rect x="200" y="20" width="160" height="50" rx="10" fill="none" stroke="currentColor"/><text x="280" y="41" text-anchor="middle">Resolve original</text><text x="280" y="58" text-anchor="middle" opacity=".7">payment + rewards</text>
+            <rect x="400" y="14" width="190" height="62" rx="10" fill="#c7ff31" fill-opacity=".4" stroke="currentColor"/><text x="495" y="36" text-anchor="middle">Persist intent</text><text x="495" y="52" text-anchor="middle" opacity=".7">annulment state +</text><text x="495" y="67" text-anchor="middle" opacity=".7">1 pending per reward</text>
+            <rect x="620" y="20" width="140" height="50" rx="10" fill="none" stroke="currentColor"/><text x="690" y="41" text-anchor="middle">Wallet rollback</text><text x="690" y="58" text-anchor="middle" opacity=".7">original movement</text>
+            <path d="M160 45H198" stroke="currentColor" marker-end="url(#a1)"/><path d="M360 45H398" stroke="currentColor" marker-end="url(#a1)"/><path d="M590 45H618" stroke="currentColor" marker-end="url(#a1)"/>
+            <path d="M690 70V120" stroke="currentColor"/><path d="M110 120H690" stroke="currentColor"/>
+            <path d="M110 120V158" stroke="currentColor" marker-end="url(#a1)"/><path d="M380 120V158" stroke="currentColor" marker-end="url(#a1)"/><path d="M650 120V158" stroke="currentColor" marker-end="url(#a1)"/>
+            <rect x="0" y="160" width="220" height="96" rx="10" fill="#c7ff31" fill-opacity=".25" stroke="currentColor"/><text x="110" y="184" text-anchor="middle" font-weight="700">Success</text><text x="110" y="206" text-anchor="middle">mark reward reverted</text><text x="110" y="224" text-anchor="middle">store remaining amount</text><text x="110" y="242" text-anchor="middle">delete pending</text>
+            <rect x="270" y="160" width="220" height="96" rx="10" fill="none" stroke="currentColor"/><text x="380" y="184" text-anchor="middle" font-weight="700">Definitive error</text><text x="380" y="206" text-anchor="middle">4xx, business conflict</text><text x="380" y="224" text-anchor="middle">record rejection</text><text x="380" y="242" text-anchor="middle">delete pending</text>
+            <rect x="540" y="160" width="220" height="96" rx="10" fill="#ff6b4a" fill-opacity=".18" stroke="currentColor"/><text x="650" y="184" text-anchor="middle" font-weight="700">Transient error</text><text x="650" y="206" text-anchor="middle">5xx, 429, version conflict</text><text x="650" y="224" text-anchor="middle">keep pending</text><text x="650" y="242" text-anchor="middle">→ reprocess later</text>
+            <text x="0" y="300" font-weight="700" opacity=".7">EDGE CASES DECIDED BEFORE THE WALLET CALL</text>
+            <rect x="0" y="316" width="240" height="88" rx="10" fill="none" stroke="currentColor" stroke-dasharray="5 4"/><text x="120" y="340" text-anchor="middle">Original not found yet</text><text x="120" y="362" text-anchor="middle" opacity=".7">accept annulment;</text><text x="120" y="380" text-anchor="middle" opacity=".7">later CREATE grants nothing</text>
+            <rect x="260" y="316" width="240" height="88" rx="10" fill="none" stroke="currentColor" stroke-dasharray="5 4"/><text x="380" y="340" text-anchor="middle">No rewards produced</text><text x="380" y="362" text-anchor="middle" opacity=".7">record “nothing to undo”;</text><text x="380" y="380" text-anchor="middle" opacity=".7">no wallet call</text>
+            <rect x="520" y="316" width="240" height="88" rx="10" fill="none" stroke="currentColor" stroke-dasharray="5 4"/><text x="640" y="340" text-anchor="middle">Annulment already accepted</text><text x="640" y="362" text-anchor="middle" opacity=".7">skip; pending items follow</text><text x="640" y="380" text-anchor="middle" opacity=".7">their own reprocess path</text>
+          </g>
+        </svg>
+        <figcaption>Figure 1. “Accepted” means the engine accepted the annulment, not that the wallet has already reversed the balance. That distinction drives everything that follows.</figcaption>
+      </figure>
+
+      <h3>1. Correlate the annulment with the original payment</h3>
+      <p>The annulment carries the processor’s transaction code, not our internal IDs. The engine rebuilds the same business identifier the original payment was stored under (event type plus transaction code, with a couple of fallback fields when the code is missing). Everything about a payment, including its inputs, stages, rewards and annulment, lives under that one partition key, so a single consistent read answers “what did this payment produce?”.</p>
+
+      <h3>2. Persist the intent</h3>
+      <p>In one conditional DynamoDB transaction the engine writes the annulment state and one <em>pending reversal</em> per reward. The pending items are written with an <code>attribute_not_exists</code> condition, so a duplicate annulment can’t schedule the same reversal twice. If the process dies right after this write, the work is not lost: the pending items are the to-do list.</p>
+
+      <h3>3. Undo exactly what was granted</h3>
+      <p>The reward record kept the wallet’s movement ID from the original top-up. The reversal calls the wallet’s rollback endpoint for that movement, with an idempotency key in the request. Rules are never re-evaluated: the engine reverses the movement, not a recalculated amount.</p>
+      <p>Rollbacks can be partial. If a purchase earned 100 points and the wallet reports 100 reverted, the reward is marked reverted with 0 remaining. If it reports 60, the remaining 40 is recorded. These are movement quantities, not the customer’s total balance.</p>
+
+      <h3>4. Record the outcome</h3>
+      <p>On success, the engine marks the reward as reverted, stores an audit result for the reversal and deletes the pending item. The audit trail matters: downstream, the annulled transaction and the reversed benefit are two different facts and both are reported to the data lake.</p>
+
+      <h2>Classifying failures</h2>
+      <p>The most important decision in the design is what to do when the wallet says no. Retrying a definitive rejection wastes capacity and hides a real problem; giving up on a transient one leaves the customer with rewards that should have been taken back.</p>
+      <table class="case-table">
+        <thead><tr><th>Wallet response</th><th>Meaning</th><th>Engine action</th></tr></thead>
+        <tbody>
+          <tr><td>2xx</td><td>Rolled back (fully or partially)</td><td>Mark reverted, store remaining quantity, delete pending.</td></tr>
+          <tr><td>4xx, including a 409 that is not a version conflict</td><td>Definitive business rejection</td><td>Record the rejection with its reason, delete pending. The reward is <em>not</em> marked reverted.</td></tr>
+          <tr><td>409 version conflict, 429, 5xx</td><td>Transient: contention, throttling or outage</td><td>Keep the pending item. A scheduler will pick it up.</td></tr>
+          <tr><td>Retry window exceeded (14 days by default)</td><td>Gave up</td><td>Record “skipped: attempts exhausted” and remove pending. Never reported as a successful compensation.</td></tr>
+        </tbody>
+      </table>
+
+      <h2>Reprocessing only what is pending</h2>
+      <p>Transient failures are handled by a separate path, on purpose. It does not re-enter the annulment flow or re-evaluate the payment; it only retries the single movement that is still pending.</p>
+
+      <figure class="case-figure">
+        <svg viewBox="0 0 760 170" role="img" aria-labelledby="fig2-title">
+          <title id="fig2-title">Reprocess path: scheduler, pending store, FIFO queue, consumer, wallet</title>
+          <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+          <g font-family="ui-monospace,monospace" font-size="12" fill="currentColor">
+            <rect x="0" y="30" width="130" height="56" rx="10" fill="none" stroke="currentColor"/><text x="65" y="54" text-anchor="middle">Scheduler</text><text x="65" y="72" text-anchor="middle" opacity=".7">per processor</text>
+            <rect x="160" y="30" width="140" height="56" rx="10" fill="none" stroke="currentColor"/><text x="230" y="54" text-anchor="middle">Pending store</text><text x="230" y="72" text-anchor="middle" opacity=".7">DynamoDB</text>
+            <rect x="330" y="30" width="140" height="56" rx="10" fill="#c7ff31" fill-opacity=".35" stroke="currentColor"/><text x="400" y="54" text-anchor="middle">SQS FIFO</text><text x="400" y="72" text-anchor="middle" opacity=".7">1 msg per reward</text>
+            <rect x="500" y="30" width="120" height="56" rx="10" fill="none" stroke="currentColor"/><text x="560" y="54" text-anchor="middle">Consumer</text><text x="560" y="72" text-anchor="middle" opacity=".7">retry 1 movement</text>
+            <rect x="650" y="30" width="110" height="56" rx="10" fill="none" stroke="currentColor"/><text x="705" y="63" text-anchor="middle">Wallet</text>
+            <path d="M130 58H158" stroke="currentColor" marker-end="url(#a2)"/><path d="M300 58H328" stroke="currentColor" marker-end="url(#a2)"/><path d="M470 58H498" stroke="currentColor" marker-end="url(#a2)"/><path d="M620 58H648" stroke="currentColor" marker-end="url(#a2)"/>
+            <path d="M560 86V130H230V88" fill="none" stroke="currentColor" stroke-dasharray="4 4" marker-end="url(#a2)"/><text x="395" y="152" text-anchor="middle" opacity=".7">success → delete pending · transient → stays pending for the next run</text>
+          </g>
+        </svg>
+        <figcaption>Figure 2. The reprocess path. Message group = payment ID, so reversals of one payment are serialized; a fresh deduplication ID per publication lets the same pending item be re-queued on a later run.</figcaption>
+      </figure>
+      <ul>
+        <li>A scheduler, triggered through an internal endpoint, reads the pending reversals for a given processor and publishes one message per reward.</li>
+        <li>The queue is FIFO with the payment ID as message group, so two reversals of the same payment never run concurrently.</li>
+        <li>If the wallet fails again, the consumer returns an error and the pending item simply stays in DynamoDB for the next run. There is no separate retry state to keep in sync.</li>
+      </ul>
+
+      <h2>The edge cases that matter</h2>
+      <ul>
+        <li><strong>Annulment before the payment.</strong> If the original payment isn’t found, the annulment is still accepted and recorded. When the payment finally arrives, the create path sees the accepted annulment and grants nothing. There is nothing to compensate because nothing was given.</li>
+        <li><strong>Payment with no rewards.</strong> Recorded as “nothing to undo”; the wallet is never called.</li>
+        <li><strong>Duplicate annulments.</strong> If the annulment state is already accepted, the flow is skipped. Pending items continue through their own reprocess path.</li>
+        <li><strong>Wrong status.</strong> Events that aren’t actually annulments are rejected as not valid instead of being processed.</li>
+      </ul>
+
+      <h2>Testing</h2>
+      <p>BDD integration scenarios run the engine against a simulated wallet and assert the final state in DynamoDB: full success, a transient error followed by a successful reprocess, a 400 rejection, a version conflict, an annulment that arrives before the payment, a rollback that reverts zero, and an expired retry window. They prove the engine’s state machine; they do not certify the real wallet’s contract, which is why the next section exists.</p>
+
+      <h2>Honest guarantees</h2>
+      <p>The design prevents most duplicates: it reads the annulment state consistently, schedules pending work conditionally and skips rewards already marked as reverted. But the wallet call and the local writes are not atomic, and idempotency of the <em>credit</em> is not the same as idempotency of the <em>reversal</em>. Before promising exactly-once, these are the points I would harden:</p>
+      <ol>
+        <li><strong>A deterministic idempotency key per reversal.</strong> If the key is generated fresh on every attempt and the wallet applies a rollback but the response is lost, the retry looks like a new request. Either the wallet must deduplicate by movement ID, or the engine should persist one key per reversal and reuse it on every attempt.</li>
+        <li><strong>Test every arrival order.</strong> “Annulment, then create” is covered. “Annulment, then a later update event, with no evaluation snapshot yet” deserves the same test, along with an annulment racing a credit that is still in flight.</li>
+        <li><strong>Order local writes so a crash leaves evidence.</strong> Record the audit result before deleting the pending item, not after. Otherwise a crash between the two writes erases the trace.</li>
+        <li><strong>Reconcile ambiguous credits.</strong> If a top-up succeeded but the engine crashed before storing its movement ID, a later reversal has nothing to roll back. Only a periodic reconciliation against the wallet closes that gap end to end.</li>
+      </ol>
+
+      <h2>Observability</h2>
+      <p>The engine emits duration metrics for the reversal and reprocess paths, counters for rejected and discarded annulments, and business events with the wallet movement IDs. The alerts I would add on top: number and age of pending reversals, rollback error rate by class, DLQ depth, and annulled payments that still hold rewards after the retry window.</p>
+
+      <h2>Takeaways</h2>
+      <ul>
+        <li>When you can’t have a distributed transaction, write the intent down first. The pending item is both the retry queue and the audit trail.</li>
+        <li>Classify errors explicitly. “Retry everything” and “retry nothing” are both wrong.</li>
+        <li>Reverse what was granted, using the original movement, never a recalculation.</li>
+        <li>Name the guarantee you actually have. “At-least-once with idempotent effects” is a respectable answer; claiming exactly-once without the pieces above is not.</li>
+      </ul>
+
+      <p class="case-footer">This case is written from my own experience. Names, internal systems and business figures are left out on purpose; the architecture and trade-offs are what matter.</p>
+    </article>
+  </main>
+
+  <footer><p>© <span id="year">2026</span> Mariano Sánchez de Vera</p><a href="../index.html#cases">More case studies ↑</a></footer>
+</body>
+</html>
