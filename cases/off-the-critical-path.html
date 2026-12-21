@@ -64,7 +64,6 @@
       <p>When the coupons service had to create and assign a coupon, it sent two events (created, assigned) to a Kinesis stream owned by the data team, in another account and another region. It did so synchronously: the screen didn’t render until both writes finished.</p>
       <p>Tracing showed both the endpoint’s total duration and the time spent waiting on those two calls. Some requests took several seconds.</p>
       <p>There was a second, quieter problem. If the stream write failed, we chose to show the coupon anyway rather than fail the request. The customer never noticed, but the data lake silently drifted out of sync, with no way to repair it.</p>
-      <p class="case-callout">I never pinned down the exact cause of the slowness: network, SDK retries, timeouts or throttling are all plausible. What I could measure was the time spent in the call, and taking it out of the request removed the impact regardless of the cause.</p>
 
       <figure class="case-figure">
         <svg viewBox="0 0 760 300" role="img" aria-labelledby="fig1-title">
